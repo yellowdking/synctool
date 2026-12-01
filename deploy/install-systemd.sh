@@ -17,6 +17,7 @@ Options:
   --public-host <ip-or-domain>   Public IP or domain for TLS SAN & onboarding URI (env SYNCTOOL_PUBLIC_HOST)
   --profile <auto|nano|standard|media>  VPS preset (default: auto, env SYNCTOOL_PROFILE)
   --spool <auto|off|memory|disk> Offline spool mode (default: auto, env SYNCTOOL_SPOOL)
+  --spool-ephemeral-wrap [bool]  Wrap disk spool with RAM-only 32B ephemeral key (default: false, env SYNCTOOL_SPOOL_EPHEMERAL_WRAP)
   --listen <addr>                Listen address (default: :54843, env SYNCTOOL_LISTEN)
   --tls <selfsigned|cert|off>    TLS mode (default: selfsigned, env SYNCTOOL_TLS)
   --tls-cert <path>              Certificate PEM path when --tls=cert (env SYNCTOOL_TLS_CERT)
@@ -31,6 +32,7 @@ EOF
 CLI_PUBLIC_HOST=""
 CLI_PROFILE=""
 CLI_SPOOL=""
+CLI_SPOOL_WRAP=""
 CLI_LISTEN=""
 CLI_TLS=""
 CLI_TLS_CERT=""
@@ -56,6 +58,19 @@ while [ "$#" -gt 0 ]; do
       CLI_SPOOL="$2"; shift 2 ;;
     --spool=*)
       CLI_SPOOL="${1#*=}"; shift ;;
+    --spool-ephemeral-wrap)
+      if [ "$#" -ge 2 ]; then
+        case "$2" in
+          1|true|TRUE|yes|YES|on|ON|0|false|FALSE|no|NO|off|OFF)
+            CLI_SPOOL_WRAP="$2"; shift 2 ;;
+          *)
+            CLI_SPOOL_WRAP="true"; shift ;;
+        esac
+      else
+        CLI_SPOOL_WRAP="true"; shift
+      fi ;;
+    --spool-ephemeral-wrap=*)
+      CLI_SPOOL_WRAP="${1#*=}"; shift ;;
     --listen)
       [ "$#" -ge 2 ] || { echo "missing value for --listen" >&2; exit 2; }
       CLI_LISTEN="$2"; shift 2 ;;
@@ -103,6 +118,7 @@ done
 [ -n "$CLI_PUBLIC_HOST" ] && SYNCTOOL_PUBLIC_HOST="$CLI_PUBLIC_HOST"
 [ -n "$CLI_PROFILE" ] && SYNCTOOL_PROFILE="$CLI_PROFILE"
 [ -n "$CLI_SPOOL" ] && SYNCTOOL_SPOOL="$CLI_SPOOL"
+[ -n "$CLI_SPOOL_WRAP" ] && SYNCTOOL_SPOOL_EPHEMERAL_WRAP="$CLI_SPOOL_WRAP"
 [ -n "$CLI_LISTEN" ] && SYNCTOOL_LISTEN="$CLI_LISTEN"
 [ -n "$CLI_TLS" ] && SYNCTOOL_TLS="$CLI_TLS"
 [ -n "$CLI_TLS_CERT" ] && SYNCTOOL_TLS_CERT="$CLI_TLS_CERT"
@@ -173,6 +189,7 @@ if [ -f "$ENV_FILE" ]; then
   SAVED_PUBLIC_HOST="${SYNCTOOL_PUBLIC_HOST-__UNSET__}"
   SAVED_PROFILE="${SYNCTOOL_PROFILE-__UNSET__}"
   SAVED_SPOOL="${SYNCTOOL_SPOOL-__UNSET__}"
+  SAVED_SPOOL_WRAP="${SYNCTOOL_SPOOL_EPHEMERAL_WRAP-__UNSET__}"
   SAVED_LISTEN="${SYNCTOOL_LISTEN-__UNSET__}"
   SAVED_TLS="${SYNCTOOL_TLS-__UNSET__}"
   SAVED_TLS_CERT="${SYNCTOOL_TLS_CERT-__UNSET__}"
@@ -186,6 +203,7 @@ if [ -f "$ENV_FILE" ]; then
   [ "$SAVED_PUBLIC_HOST" != "__UNSET__" ] && SYNCTOOL_PUBLIC_HOST="$SAVED_PUBLIC_HOST"
   [ "$SAVED_PROFILE" != "__UNSET__" ] && SYNCTOOL_PROFILE="$SAVED_PROFILE"
   [ "$SAVED_SPOOL" != "__UNSET__" ] && SYNCTOOL_SPOOL="$SAVED_SPOOL"
+  [ "$SAVED_SPOOL_WRAP" != "__UNSET__" ] && SYNCTOOL_SPOOL_EPHEMERAL_WRAP="$SAVED_SPOOL_WRAP"
   [ "$SAVED_LISTEN" != "__UNSET__" ] && SYNCTOOL_LISTEN="$SAVED_LISTEN"
   [ "$SAVED_TLS" != "__UNSET__" ] && SYNCTOOL_TLS="$SAVED_TLS"
   [ "$SAVED_TLS_CERT" != "__UNSET__" ] && SYNCTOOL_TLS_CERT="$SAVED_TLS_CERT"
@@ -201,6 +219,8 @@ SYNCTOOL_PUBLIC_HOST=${SYNCTOOL_PUBLIC_HOST:-}
 SYNCTOOL_PROFILE=${SYNCTOOL_PROFILE:-auto}
 # auto 跟随档位；设为 off 可手动彻底关闭离线暂存（仅保留 Mode A 实时零落盘管道）
 SYNCTOOL_SPOOL=${SYNCTOOL_SPOOL:-auto}
+# 开启后使用纯内存 32B 瞬态密钥流式包裹磁盘暂存，实现抗快照密码学粉碎
+SYNCTOOL_SPOOL_EPHEMERAL_WRAP=${SYNCTOOL_SPOOL_EPHEMERAL_WRAP:-false}
 SYNCTOOL_TLS=${SYNCTOOL_TLS:-selfsigned}
 SYNCTOOL_TLS_CERT=${SYNCTOOL_TLS_CERT:-}
 SYNCTOOL_TLS_KEY=${SYNCTOOL_TLS_KEY:-}
