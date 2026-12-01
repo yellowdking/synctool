@@ -194,10 +194,12 @@ Negotiates exact server profile capabilities, `N × 65,552 B` chunk sizing, and 
 ```json
 {
   "proto_v": 1,
+  "features": ["pipe_v1", "sse_events", "long_poll", "clock_skew_sync", "mailbox_rebind_merge", "spool_v1"],
   "profile": "standard",
   "server_ts": 1764246000,
   "cert_expires_at": 1827318000,
   "cert_rotate_recommended": false,
+  "spool_ephemeral_wrap": false,
   "crypto_plaintext_block_bytes": 65536,
   "crypto_block_bytes": 65552,
   "streaming": {
@@ -226,6 +228,7 @@ Negotiates exact server profile capabilities, `N × 65,552 B` chunk sizing, and 
 }
 ```
 - When `--spool=off`: `spool.enabled = false`, `spool.backend = "off"`, all spool capacity/count fields = `0`.
+- Optional `spool_ephemeral_wrap`: `true` iff `spool.backend == "disk"` and `--spool-ephemeral-wrap` (`SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true`) is enabled (in which case `"spool_ephemeral_wrap"` is also appended to `features`).
 
 ---
 
@@ -584,7 +587,7 @@ Aborts an uncommitted upload and reclaims quota immediately.
     - **`part_id == 0` (Manifest)**: independent limit of **`16`** downloads across all profiles (`spool.max_manifest_downloads`), preventing repeated `inbox list` refreshes from locking out unread parcels on `nano`.
     - **`part_id >= 1` (Attachment blobs)**: `spool.max_downloads_per_chunk` (`3` on `nano`, `5` on `standard`/`media`).
   - Acquires `transferSem`.
-  - **`disk` backend**: serves `p{part_id}_c{tx_idx}.enc` directly via `http.ServeContent` (**Linux `sendfile` zero-copy**, no secondary server-side encryption wrapper).
+  - **`disk` backend**: by default serves `p{part_id}_c{tx_idx}.enc` directly via `http.ServeContent` (**Linux `sendfile` zero-copy**); when `--spool-ephemeral-wrap` is active, streams `p{part_id}_c{tx_idx}.enc` through 1:1 `AES-256-CTR` unwrapping per `CRYPTO_AND_AUTH.md` §7.6.
   - **`memory` backend**: writes directly from RAM slice.
   - **NEVER deletes item on `GET`.** Recipient pulls `part_id=0` (Manifest) first to preview, then pulls `part_id=1..N` chunks with checkpoint resume, verifies STREAM AEAD tags + manifest SHA-256 on disk, updates `seen_msg_ids`, and then calls `/ack`.
 - **Response `200 OK`**: `Content-Type: application/octet-stream`, `Content-Length: <chunk_bytes>`, `Cache-Control: no-store`.
@@ -593,7 +596,7 @@ Aborts an uncommitted upload and reclaims quota immediately.
 Permanently destroys the spooled item after end-to-end verification and local persistence.
 - **Auth**: Relay Access HMAC + `X-Sync-Mailbox-Sig` (signed with `item.mailbox_id` per `CRYPTO_AND_AUTH.md` §7.4).
 - **Request JSON**: `{}`
-- **Behavior**: Removes item from index, immediately runs `os.RemoveAll` (`disk`) or `clear()` every slice (`memory`), reclaims global & mailbox quotas.
+- **Behavior**: Removes item from index, immediately zeroes any in-memory `ephemeral_wrap_key` & `SealedHeader` (`--spool-ephemeral-wrap`) or chunk slices (`memory`) via `clear()`, runs `os.RemoveAll` (`disk`), and reclaims global & mailbox quotas.
 - **Response `200 OK`**: `{"item_id": "...", "burned": true}`. (Retry against already-burned item returns `404 ERR_NOT_FOUND`, which SDK treats as burned.)
 
 ---
@@ -610,6 +613,8 @@ Permanently destroys the spooled item after end-to-end verification and local pe
     4. If resolved profile selects `spool=disk`, verify `--data-dir` is writable with `>= 256 MiB` free space; otherwise downgrade `spool` to `memory` and log a warning.
 - **`--spool` / `SYNCTOOL_SPOOL`**: `auto` *(default, inherits profile)* | **`off`** *(explicit manual kill-switch disabling all Mode B offline storage)* | `memory` | `disk`.
   - Any explicit `--spool` setting **strictly overrides** `--profile`'s default backend (e.g., `--profile=auto --spool=off` keeps optimal streaming limits while guaranteeing zero offline persistence).
+- **`--spool-ephemeral-wrap` / `SYNCTOOL_SPOOL_EPHEMERAL_WRAP`**: `false` *(default)* | `true`.
+  - Effective when `spool=disk`: wraps each spooled item's chunks (`AES-256-CTR`) and `SealedHeader` under a per-item 32-byte CSPRNG RAM key (`ephemeral_wrap_key`, never written to disk; see `CRYPTO_AND_AUTH.md` §7.6). Zero client/wire changes; upon `/ack`, abort, or TTL expiry, `clear(ephemeral_wrap_key)` crypto-shreds residual SSD blocks and cloud snapshots. On relay restart, uncollected `ephemeral_wrapped` items are automatically purged while `mailbox.json` registrations remain intact.
 
 ### 6.2 Frozen Three-Tier Resource Matrix
 
@@ -709,10 +714,10 @@ Permanently destroys the spooled item after end-to-end verification and local pe
       <mb_2hex>/<mailbox_id>/
         mailbox.json    # {"auth_pk_b64":"...","deposit_tokens":[{"token_id":"...","token_hash_hex":"..."}]}
         <item_id>/
-          item.json     # {"sealed_header":"...","declared_total_bytes":...,"committed":true,"created_at":...,"expires_at":...,"parts":[...]}
-          p0_c0.enc     # raw encrypted Manifest chunk
-          p1_c0.enc     # raw encrypted Blob chunk (served via sendfile)
+          item.json     # {"sealed_header":"...","ephemeral_wrapped":false,"declared_total_bytes":...,"committed":true,"created_at":...,"expires_at":...,"parts":[...]}
+          p0_c0.enc     # encrypted Manifest chunk (raw, or AES-256-CTR wrapped when ephemeral_wrapped=true)
+          p1_c0.enc     # encrypted Blob chunk (served via sendfile by default, or streamed unwrap when ephemeral_wrapped=true)
   ```
-- **Startup Recovery**: Scans `<data-dir>/spool/` to rebuild the lightweight RAM index, immediately purges expired items, abandoned uncommitted uploads past `uncommitted_ttl_sec`, and orphaned `.tmp` files.
+- **Startup Recovery**: Scans `<data-dir>/spool/` to rebuild the lightweight RAM index, immediately purges expired items, any `ephemeral_wrapped == true` items from a previous process (whose RAM `ephemeral_wrap_key` no longer exists), abandoned uncommitted uploads past `uncommitted_ttl_sec`, and orphaned `.tmp` files.
 - **Lazy GC (Near-Zero Idle Footprint)**: When `active_rooms == 0` AND `spooled_items == 0`, the background GC ticker pauses completely (woken automatically on next room creation or spool init), keeping idle CPU ≈ `0.0%`, disk I/O = `0`, and RSS `< 15 MiB`.
 - **Log Redaction**: Runtime logs emit only sanitized 8-char ID prefixes, error codes, quota/ban events, and HTTP status codes; Docker compose templates cap `json-file` logs at `max-size: 5m`, `max-file: 2`.
