@@ -26,12 +26,12 @@ import (
 )
 
 const (
-	clientAgentHeader    = "synctool-go/1.0"
-	maxAutoClockSkewSec  = int64(365 * 86400) // ±365 days max auto-calibration skew
-	maxControlRespBytes  = int64(4 * 1024 * 1024)
-	maxChunkRespBytes    = int64(8 * 1024 * 1024)
-	minWatchBackoff      = 250 * time.Millisecond
-	maxWatchBackoff      = 5 * time.Second
+	clientAgentHeader   = "synctool-go/1.0"
+	maxAutoClockSkewSec = int64(365 * 86400) // ±365 days max auto-calibration skew
+	maxControlRespBytes = int64(4 * 1024 * 1024)
+	maxChunkRespBytes   = int64(8 * 1024 * 1024)
+	minWatchBackoff     = 250 * time.Millisecond
+	maxWatchBackoff     = 5 * time.Second
 )
 
 // sseIdleTimeout bounds silent half-open SSE connections (relay sends ": ping" every 20s).
