@@ -31,7 +31,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..');
 const GO_BIN = process.env.SYNCTOOL_GO_BIN || 'go';
 
-async function spawnRelayOnPort(relayBin, { port, dataDir, profile = 'nano', spool = 'memory', tlsMode = 'selfsigned' }) {
+async function spawnRelayOnPort(relayBin, { port, dataDir, profile = 'nano', spool = 'memory', tlsMode = 'selfsigned', extraServeArgs = [] }) {
   const listenAddr = `127.0.0.1:${port}`;
   const certFile = path.join(dataDir, 'cert.pem');
   let relayURI = null;
@@ -48,7 +48,7 @@ async function spawnRelayOnPort(relayBin, { port, dataDir, profile = 'nano', spo
 
   const child = spawn(
     relayBin,
-    ['serve', '--public-host', '127.0.0.1', '--listen', listenAddr, '--profile', profile, '--spool', spool, '--tls', tlsMode, '--data-dir', dataDir],
+    ['serve', '--public-host', '127.0.0.1', '--listen', listenAddr, '--profile', profile, '--spool', spool, '--tls', tlsMode, '--data-dir', dataDir, ...extraServeArgs],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
   let stderrBuf = '';
@@ -100,6 +100,8 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
   let inst1 = null;
   let inst2 = null;
   let inst3 = null;
+  let inst4 = null;
+  let inst5 = null;
   try {
     inst1 = await spawnRelayOnPort(relayBin, { port: healPort, dataDir: healRelayDir, profile: 'nano', spool: 'memory' });
     const healURI = inst1.relayURI;
@@ -350,10 +352,73 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
     assert.equal(subPing.result?.profile, 'nano');
     assert.equal(subPing.result?.spool_backend, 'memory');
     log('   All 3 runnable examples verified successfully!');
+
+    // =========================================================================
+    // SCENARIO 11: `--spool=disk --spool-ephemeral-wrap` Real-Process Cross-Lang E2E
+    // =========================================================================
+    log('11. Verifying --spool=disk --spool-ephemeral-wrap (caps, wrapped disk state, TS->Go pull & restart purge)...');
+    await inst3.stopKeepData();
+    inst4 = await spawnRelayOnPort(relayBin, {
+      port: healPort,
+      dataDir: healRelayDir,
+      profile: 'nano',
+      spool: 'disk',
+      extraServeArgs: ['--spool-ephemeral-wrap'],
+    });
+    await inst4.waitReady(healURI);
+
+    const wrapCaps = await tsHealBobReopened.capabilities({ refresh: true });
+    assert.equal(wrapCaps.spool_ephemeral_wrap, true, `expected spool_ephemeral_wrap=true, got ${JSON.stringify(wrapCaps)}`);
+    assert.ok(wrapCaps.features.includes('spool_ephemeral_wrap'), 'expected spool_ephemeral_wrap in features');
+
+    // Go CLI auto-heals its mailbox onto the fresh disk spool, then TS sends a multi-chunk blob to Go!
+    await runCLI(cliBin, goHealCfg, ['inbox', 'list']);
+    const wrapPayload = Buffer.alloc(320 * 1024 + 29, 0x5a);
+    const wrapSent1 = await tsHealBobReopened.sendToDevice(initGo.result.device_id, {
+      appId: 'com.yellowdking.notes',
+      schema: 'note.item.v1',
+      inlinePayload: { text: 'wrapped-multi-chunk-ts-to-go' },
+      blobs: [blobFromBytes(wrapPayload, { role: 'file', name: 'wrapped.bin', mime: 'application/octet-stream' })],
+    });
+    const goMbId = initGo.result.mailbox_id;
+    const item1DiskDir = path.join(healRelayDir, 'spool', goMbId.slice(0, 2), goMbId, wrapSent1.itemId);
+    const rawMeta1 = fs.readFileSync(path.join(item1DiskDir, 'item.json'), 'utf8');
+    assert.equal(rawMeta1.includes('"sealed_header"'), false, 'item.json must not persist plaintext sealed_header');
+    assert.equal(JSON.parse(rawMeta1).ephemeral_wrapped, true);
+
+    const wrapOutDir = path.join(workDir, 'wrap-out');
+    const goWrapPull = await runCLI(cliBin, goHealCfg, ['inbox', 'pull', '--item', wrapSent1.itemId, '--out', wrapOutDir]);
+    assert.equal(goWrapPull.code, 0, `Go CLI pull of wrapped parcel failed: ${JSON.stringify(goWrapPull)}`);
+    const savedBuf = fs.readFileSync(path.join(wrapOutDir, 'wrapped.bin'));
+    assert.equal(Buffer.compare(savedBuf, wrapPayload), 0, 'decrypted wrapped.bin content mismatch');
+    assert.equal(fs.existsSync(item1DiskDir), false, 'item1DiskDir must be removed after ACK');
+
+    // Send 2nd parcel without pulling, restart relay -> loadFromDisk purges orphaned wrapped directory!
+    const wrapSent2 = await tsHealBobReopened.sendText('Go-Heal-Alice', 'uncollected-before-reboot');
+    const item2DiskDir = path.join(healRelayDir, 'spool', goMbId.slice(0, 2), goMbId, wrapSent2.itemId);
+    assert.equal(fs.existsSync(item2DiskDir), true);
+
+    await inst4.stopKeepData();
+    inst5 = await spawnRelayOnPort(relayBin, {
+      port: healPort,
+      dataDir: healRelayDir,
+      profile: 'nano',
+      spool: 'disk',
+      extraServeArgs: ['--spool-ephemeral-wrap'],
+    });
+    await inst5.waitReady(healURI);
+    assert.equal(fs.existsSync(item2DiskDir), false, 'loadFromDisk must purge orphaned ephemeral_wrapped directory');
+    const afterRebootList = await runCLI(cliBin, goHealCfg, ['inbox', 'list']);
+    assert.equal(afterRebootList.code, 0);
+    assert.equal(afterRebootList.result.length, 0, 'inbox must be empty after restart purge');
+    await tsHealBobReopened.close();
+    log('   Real-process --spool-ephemeral-wrap cross-language E2E passed!');
   } finally {
     if (inst1) await inst1.stopKeepData().catch(() => {});
     if (inst2) await inst2.stopKeepData().catch(() => {});
     if (inst3) await inst3.stopKeepData().catch(() => {});
+    if (inst4) await inst4.stopKeepData().catch(() => {});
+    if (inst5) await inst5.stopKeepData().catch(() => {});
     fs.rmSync(healRelayDir, { recursive: true, force: true });
   }
 }
