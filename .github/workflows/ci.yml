@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go-test:
     name: Go Vet, Zero-Dep Check & Race Tests
@@ -94,7 +98,7 @@ jobs:
 
   swift-test:
     name: Swift SDK Golden Vectors, Live Relay E2E & iOS Simulator Build
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
