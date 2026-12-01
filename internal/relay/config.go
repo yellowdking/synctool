@@ -285,19 +285,20 @@ func ComputeSafeGoMemLimit(effectiveMem uint64, preset ProfilePreset) int64 {
 }
 
 type Config struct {
-	ListenAddr       string
-	PublicHost       string
-	Profile          ProfileName
-	Spool            SpoolBackend
-	TLSMode          TLSMode
-	TLSCertPath      string
-	TLSKeyPath       string
-	DataDir          string
-	AccessKey        string
-	TrustedProxies   []netip.Prefix
-	CORSOrigins      []string
-	MaxBandwidthMbps float64
-	ServerVersion    string
+	ListenAddr         string
+	PublicHost         string
+	Profile            ProfileName
+	Spool              SpoolBackend
+	SpoolEphemeralWrap bool
+	TLSMode            TLSMode
+	TLSCertPath        string
+	TLSKeyPath         string
+	DataDir            string
+	AccessKey          string
+	TrustedProxies     []netip.Prefix
+	CORSOrigins        []string
+	MaxBandwidthMbps   float64
+	ServerVersion      string
 
 	// Optional overrides (0 = inherit preset)
 	SpoolMaxTotalBytes      int64
@@ -355,6 +356,13 @@ func LoadConfigFromEnv(base Config) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("SYNCTOOL_SPOOL")); v != "" {
 		cfg.Spool = SpoolBackend(strings.ToLower(v))
 	}
+	if v := strings.TrimSpace(os.Getenv("SYNCTOOL_SPOOL_EPHEMERAL_WRAP")); v != "" {
+		b, err := parseEnvBool(v)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SYNCTOOL_SPOOL_EPHEMERAL_WRAP: %q", v)
+		}
+		cfg.SpoolEphemeralWrap = b
+	}
 	if v := strings.TrimSpace(os.Getenv("SYNCTOOL_TLS")); v != "" {
 		cfg.TLSMode = TLSMode(strings.ToLower(v))
 	}
@@ -392,6 +400,17 @@ func LoadConfigFromEnv(base Config) (Config, error) {
 		cfg.MaxBandwidthMbps = mbps
 	}
 	return cfg, nil
+}
+
+func parseEnvBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "t", "true", "yes", "on":
+		return true, nil
+	case "0", "f", "false", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("expected boolean value, got %q", raw)
+	}
 }
 
 // ParseCORSOrigins parses comma-separated exact origins (e.g. "https://app.example.com,http://localhost:5173") or "*".
