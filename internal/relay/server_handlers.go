@@ -31,6 +31,9 @@ func (s *Server) featureList() []string {
 	}
 	if s.spool.Enabled() {
 		feats = append(feats, "spool_v1")
+		if s.spool.EphemeralWrap() {
+			feats = append(feats, "spool_ephemeral_wrap")
+		}
 	}
 	return feats
 }
@@ -103,6 +106,7 @@ func (s *Server) handleCaps(w http.ResponseWriter, ac reqAuthContext) {
 		"server_version":               s.serverVersion(),
 		"features":                     s.featureList(),
 		"profile":                      string(p.Name),
+		"spool_ephemeral_wrap":         s.spool.EphemeralWrap(),
 		"server_ts":                    ac.now.Unix(),
 		"cert_expires_at":              exp,
 		"cert_rotate_recommended":      rot,
