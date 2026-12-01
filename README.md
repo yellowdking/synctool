@@ -118,7 +118,7 @@ docker compose -f docker-compose.caddy.yml up -d
 ```bash
 # 从 GitHub Releases 下载对应架构的 synctool-relay 静态二进制，运行安装脚本：
 sudo bash deploy/install-systemd.sh --public-host 1.2.3.4 --profile auto
-# 如需纯内存零离线暂存，追加：--spool off
+# 如需纯内存零离线暂存，追加：--spool off；如需磁盘暂存抗快照密码学粉碎，追加：--spool-ephemeral-wrap
 ```
 
 ---
