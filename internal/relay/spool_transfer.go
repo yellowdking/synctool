@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/cipher"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -32,6 +33,7 @@ func (s *SpoolStore) InitUpload(req SpoolInitRequest, depositToken string, now t
 	if err != nil || len(hdrBytes) != SealedHeaderLen {
 		return SpoolInitResponse{}, newAPIError(400, "ERR_BAD_REQUEST", "sealed_header must decode to exactly 208 bytes", false)
 	}
+	defer clear(hdrBytes)
 	if len(req.Parts) == 0 || len(req.Parts) > MaxPartsPerItem {
 		return SpoolInitResponse{}, newAPIError(400, "ERR_BAD_REQUEST", "parts must contain 1..64 entries", false)
 	}
@@ -164,10 +166,10 @@ func (s *SpoolStore) InitUpload(req SpoolInitRequest, depositToken string, now t
 		partsMap[p.PartID] = p
 	}
 
+	itemID := "itm_" + hexPart
 	it := &spoolItem{
-		id:                 "itm_" + hexPart,
+		id:                 itemID,
 		mailboxID:          req.MailboxID,
-		sealedHeader:       req.SealedHeader,
 		declaredTotalBytes: req.DeclaredTotalBytes,
 		committed:          false,
 		uploadToken:        uploadTok,
@@ -180,10 +182,29 @@ func (s *SpoolStore) InitUpload(req SpoolInitRequest, depositToken string, now t
 		receivedSizes:      make(map[chunkKey]int64),
 		downloads:          make(map[chunkKey]int),
 	}
+	if s.EphemeralWrap() {
+		wrapKey, kerr := generateEphemeralWrapKey()
+		if kerr != nil {
+			return SpoolInitResponse{}, kerr
+		}
+		wrappedHdr, werr := wrapSealedHeaderRaw(wrapKey, itemID, hdrBytes)
+		if werr != nil {
+			clear(wrapKey[:])
+			return SpoolInitResponse{}, werr
+		}
+		it.ephemeralWrapped = true
+		it.ephemeralWrapKey = wrapKey
+		clear(wrapKey[:])
+		it.wrappedHeaderRaw = wrappedHdr
+		it.chunkWriteSeq = make(map[chunkKey]uint64)
+	} else {
+		it.sealedHeader = req.SealedHeader
+	}
 	if s.backend == SpoolMemory {
 		it.memChunks = make(map[chunkKey][]byte)
 	} else {
 		if err := s.persistItemLocked(it); err != nil {
+			it.shredSecretsLocked()
 			_ = os.RemoveAll(s.itemDir(it.mailboxID, it.id))
 			return SpoolInitResponse{}, err
 		}
@@ -341,10 +362,20 @@ func (s *SpoolStore) PutChunk(
 	}
 	it.inFlight[ck] = contentLen
 	mbID := it.mailboxID
+	var wrapItem bool
+	var wrapKey [32]byte
+	var writeSeq uint64
 	if s.backend == SpoolDisk {
 		it.activeIO++
+		if it.ephemeralWrapped {
+			wrapItem = true
+			wrapKey = it.ephemeralWrapKey
+			it.nextWriteSeq++
+			writeSeq = it.nextWriteSeq
+		}
 	}
 	s.mu.Unlock()
+	defer clear(wrapKey[:])
 
 	var releaseOnce sync.Once
 	releaseInFlight := func() {
@@ -415,6 +446,15 @@ func (s *SpoolStore) PutChunk(
 			}
 			return 0, err
 		}
+		var ctrStream cipher.Stream
+		if wrapItem {
+			ctrStream, err = newSpoolChunkCTR(wrapKey, itemID, partID, txIdx, writeSeq)
+			if err != nil {
+				_ = f.Close()
+				_ = os.Remove(tmpPath)
+				return 0, err
+			}
+		}
 		var total int64
 		var copyErr error
 		for total < contentLen {
@@ -423,6 +463,9 @@ func (s *SpoolStore) PutChunk(
 			}
 			nr, rerr := reader.Read(buf)
 			if nr > 0 {
+				if ctrStream != nil {
+					ctrStream.XORKeyStream(buf[:nr], buf[:nr])
+				}
 				nw, werr := f.Write(buf[:nr])
 				total += int64(nw)
 				if werr != nil {
@@ -481,6 +524,9 @@ func (s *SpoolStore) PutChunk(
 			return total, err
 		}
 		cur.receivedSizes[ck] = contentLen
+		if wrapItem {
+			cur.chunkWriteSeq[ck] = writeSeq
+		}
 		s.mu.Unlock()
 		return contentLen, nil
 	}
@@ -538,7 +584,11 @@ func (s *SpoolStore) Commit(itemID, uploadToken string, now time.Time) (int64, e
 	for _, p := range it.partOrder {
 		var partSum int64
 		for c := 0; c < p.ChunkCount; c++ {
-			sz, present := it.receivedSizes[chunkKey{partID: p.PartID, txIdx: uint32(c)}]
+			ck := chunkKey{partID: p.PartID, txIdx: uint32(c)}
+			sz, present := it.receivedSizes[ck]
+			if present && it.ephemeralWrapped && it.chunkWriteSeq[ck] == 0 {
+				present = false
+			}
 			if !present {
 				if len(missing) < 16 {
 					missing = append(missing, fmt.Sprintf("%d:%d", p.PartID, c))
@@ -700,9 +750,23 @@ func (s *SpoolStore) ServeChunk(w http.ResponseWriter, r *http.Request, rc *http
 		return newAPIError(404, "ERR_NOT_FOUND", "spool item not found", false)
 	}
 	ck := chunkKey{partID: partID, txIdx: txIdx}
-	if _, exists := it.receivedSizes[ck]; !exists {
+	expectedSize, exists := it.receivedSizes[ck]
+	if !exists {
 		s.mu.Unlock()
 		return newAPIError(404, "ERR_NOT_FOUND", "chunk not found", false)
+	}
+	var wrapItem bool
+	var wrapKey [32]byte
+	var writeSeq uint64
+	if it.ephemeralWrapped {
+		seq := it.chunkWriteSeq[ck]
+		if seq == 0 {
+			s.mu.Unlock()
+			return newAPIError(404, "ERR_NOT_FOUND", "chunk wrap sequence not found", false)
+		}
+		wrapItem = true
+		wrapKey = it.ephemeralWrapKey
+		writeSeq = seq
 	}
 
 	limit := s.maxDownloadsPerChunk
@@ -710,6 +774,7 @@ func (s *SpoolStore) ServeChunk(w http.ResponseWriter, r *http.Request, rc *http
 		limit = MaxManifestDownloads // Independent 16-download cap for manifest (part_id=0).
 	}
 	if it.downloads[ck] >= limit {
+		clear(wrapKey[:])
 		s.mu.Unlock()
 		return newAPIError(403, "ERR_DOWNLOAD_LIMIT_EXCEEDED", "chunk download limit exceeded", false)
 	}
@@ -728,6 +793,7 @@ func (s *SpoolStore) ServeChunk(w http.ResponseWriter, r *http.Request, rc *http
 	it.activeIO++
 	chunkPath := s.chunkFilePath(it.mailboxID, it.id, partID, txIdx)
 	s.mu.Unlock()
+	defer clear(wrapKey[:])
 
 	f, err := os.Open(chunkPath)
 	if err != nil {
@@ -739,7 +805,9 @@ func (s *SpoolStore) ServeChunk(w http.ResponseWriter, r *http.Request, rc *http
 	}
 
 	var serveErr error
-	if s.bw != nil {
+	if wrapItem {
+		serveErr = s.serveWrappedDiskChunk(w, r, rc, f, expectedSize, wrapKey, it.id, partID, txIdx, writeSeq)
+	} else if s.bw != nil {
 		info, serr := f.Stat()
 		if serr != nil {
 			_ = f.Close()
