@@ -581,7 +581,7 @@ func TestParseProcSelfCgroupPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = os.WriteFile(filepath.Join(cgRoot, "memory.max"), []byte("max\n"), 0o600)
-	_ = os.WriteFile(filepath.Join(cgRoot, "system.slice", "memory.max"), []byte("536870912\n"), 0o600)                      // 512 MiB
+	_ = os.WriteFile(filepath.Join(cgRoot, "system.slice", "memory.max"), []byte("536870912\n"), 0o600)                     // 512 MiB
 	_ = os.WriteFile(filepath.Join(cgRoot, "system.slice", "docker-xyz.scope", "memory.max"), []byte("268435456\n"), 0o600) // 256 MiB tightest!
 	_ = os.WriteFile(filepath.Join(leafDir, "memory.max"), []byte("max\n"), 0o600)
 
