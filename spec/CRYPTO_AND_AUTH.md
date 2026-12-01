@@ -385,6 +385,11 @@ master_prk = HKDF-Extract(
    ```
    发送端常量时间校验 `ack_mac` 通过后，双方调用 `/close`（`reason: "completed"`）结束管道。
 
+### 5.5 流 2 0-RTT 前向保密边界与安全取舍
+- **发送端前向保密（已具备）**：发送端 A 为每条流 2 消息生成全新一次性 X25519 密钥对 `(e_A, E_A)`，封装完成后立即擦零 `e_A`。即使发送端设备日后失陷导致 `device_master_seed` 泄露，攻击者也无法还原历史 `e_A` 或解密过去发出的流 2 包裹，且接收端可通过单设备吊销即时阻断后续投递。
+- **接收端离线 PFS 与 PCS 取舍**：为支持接收端关机离线时的 0-RTT 零交互推送及单 32B `device_master_seed` 无状态多应用共享，流 2 使用接收端长期公钥 `kem_pk_B` 计算 `dh = X25519(e_A, kem_pk_B)`，因此**不包含接收端离线前向保密（Receiver-side PFS）与 Double Ratchet 事后自愈（PCS）**（`clear_header.flags` bit 0 与 2B `reserved` 预留供未来版本按需扩展预密钥）。
+- **场景选型与失陷处置**：超敏感一次性资产迁移（如整库私钥换机）应优先使用具备完整双向 PFS 与零落盘特性的流 1（`purpose = "oneshot"`）；若接收端设备失窃或主种子疑似泄露，应在其余受信任端吊销该设备并重新初始化主种子。
+
 ---
 
 ## 6. STREAM 分块流式 AEAD 与填充规范
@@ -532,6 +537,25 @@ canonical_req =
   - 客户端在 `/v1/ping` 或 `/v1/caps` 返回 `cert_expires_at` 剩余 **< 30 天**（`cert_rotate_recommended == true`）时向用户触发轮换提醒。
 - **反代模式（`tls=off`）**：服务端仅允许在监听地址为 loopback（`127.0.0.1` / `::1`）或显式配置 `TRUSTED_PROXIES` 时启用 `tls=off`；客户端对外部反代域名强制走系统根 CA 的 TLS 1.3。
 - **URI 安全红线**：`synctool://relay?...` 与 `synctool://pair?...` 中的敏感密钥（`k`、`s`）置于 `#fragment`（防止出现在 HTTP 请求或反代日志中）；所有客户端严禁将含密钥 URI 写入日志/崩溃上报，移动端严禁注册系统全局 Deep Link 拦截该 scheme。
+
+### 7.6 磁盘暂存服务端瞬态包裹粉碎（`--spool-ephemeral-wrap`，可选）
+仅当中继处于 `spool = "disk"` 且启用 `--spool-ephemeral-wrap`（`SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true`，默认 `false`）时生效，对客户端协议线缆、端到端密文与测试向量**完全透明零改动**：
+1. **纯内存瞬态密钥**：`POST /v1/spool/init` 为每个暂存条目生成独立 32B CSPRNG `ephemeral_wrap_key`，**严格仅保存在服务端进程内存中**，严禁写入 `item.json` 或日志。
+2. **`SealedHeader` 禁止明文落盘**：磁盘 `item.json` 标记 `"ephemeral_wrapped": true`，且**不得落盘明文 `sealed_header`**（仅在内存中持有原始 `SealedHeader` 并将磁盘字段置空，或使用 `HKDF-SHA256(ikm = ephemeral_wrap_key(32B), salt = nil, info = utf8("synctool-v1/spool-wrap/header\x00") || utf8(item_id))` 派生的密钥流加密存储为 `wrapped_header_b64`），确保底层云盘快照与闪存残留页中不含明文临时公钥 $E_A$。
+3. **分片流式包裹与重试防重用**：每次调用 `PUT /v1/spool/{item_id}/parts/{part_id}/chunks/{tx_idx}` 写盘时，在内存中递增分配 `write_seq`（`uint64`），按 `HKDF-SHA256`（`salt = nil`）派生 48B 密钥与初始计数器：
+   ```
+   wrap_info =
+       utf8("synctool-v1/spool-wrap/chunk\x00")
+       || utf8(item_id)
+       || uint32_be(part_id)
+       || uint32_be(tx_idx)
+       || uint64_be(write_seq)
+   key_iv(48B) = HKDF-SHA256(ikm = ephemeral_wrap_key(32B), salt = nil, info = wrap_info, L = 48)
+   wrap_key    = key_iv[0:32]   // AES-256 key (32B)
+   wrap_iv     = key_iv[32:48]  // AES-CTR IV  (16B)
+   ```
+   服务端在池化缓冲流式写盘时以 `AES-256-CTR` 1:1 二次包裹客户端密文（零字节膨胀，缓冲归还前 `clear()` 清零）；`GET` 拉取时按该分片最新生效的 `write_seq` 流式解包还原。
+4. **即时密码学粉碎与重启清理**：条目签收（`ACK`）、中止（`DELETE`）或 TTL 过期销毁时，第一时间执行 `clear(ephemeral_wrap_key)` 并清空内存 `SealedHeader`，使底层 SSD 残留页与历史云快照立即不可逆失效；中继重启执行 `loadFromDisk` 时，凡遇 `ephemeral_wrapped == true` 的目录（前序进程内存密钥已消失）一律立即 `os.RemoveAll` 删除并跳过。
 
 ---
 
