@@ -57,6 +57,15 @@ flowchart LR
 | **包裹内容** | 不透明数字 `part_id` (`0..63`)、密文分片长度与 TTL | 任何文字正文、图片/视频/语音明文、文件名、MIME 类型 |
 | **身份与防伪** | 随机 `msg_id` 与临时公钥 $E_A$ | 离线推送发送方身份（Sealed Sender）、双方长期公钥、6 位 SAS、二维码 `oob_secret` |
 
+### 协议安全取舍与选型建议
+
+- **前向保密边界（流 1 vs 流 2）**：
+  - **流 1（`--oneshot` 一次性传输 / `pair` 首次绑定）**：采用双端临时 X25519 协商 + Mode A 纯内存零落盘直通，传输结束即擦零临时私钥与会话密钥，**具备完整的双向前向保密（PFS）**。整套 SSH 私钥换机等超敏感一次性迁移建议使用 `--oneshot`。
+  - **流 2（已绑定设备 0-RTT 定向推送）**：为支持接收端关机离线直推与单 32B `device_master_seed` 无状态恢复，采用 `Ephemeral-Static X25519`（每条消息全新随机临时密钥对用完即擦零 + 接收端长期公钥），**具备发送端前向保密与单设备精准吊销，但不包含接收端离线 PFS 与 Double Ratchet 事后自愈**。若接收端设备失窃或主种子泄露，请在其他设备上执行 `device revoke` 吊销该设备，并在新环境重新 `init` 生成主种子后重绑。
+- **磁盘暂存删除与密码学粉碎（`--spool-ephemeral-wrap`）**：
+  - 默认 `spool=disk` 在签收（`ACK`）或过期时通过 `os.RemoveAll()` 删除端到端密文（中继无解密密钥，但底层 SSD 磨损均衡或云盘快照可能保留历史密文块）。
+  - 对物理残留敏感时：中小数据可用 `--spool=memory`（内存 `clear()` 清零）或 `--spool=off`（Mode A 零落盘直传）；大文件离线暂存可开启 `--spool-ephemeral-wrap`（环境变量 `SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true`），启用服务端纯内存 32B 瞬态密钥包裹，签收或过期即抹零内存密钥实现抗快照密码学粉碎（客户端零改动；唯一取舍为中继重启时在途未领离线包裹自动作废需重发，信箱与配对关系不受影响）。
+
 ---
 
 ## 全档位 VPS 预设与手动暂存开关
@@ -86,7 +95,7 @@ cd deploy
 # 1. 在统一的 synctool_data 命名卷（UID 65532:65532）内初始化私有密钥与 730 天自签证书（将 1.2.3.4 替换为你的 VPS 公网 IP）
 SYNCTOOL_PUBLIC_HOST=1.2.3.4 docker compose run --rm synctool-relay init
 
-# 2. 启动中继（默认 standard / 256m；如需彻底关闭离线暂存，加 SYNCTOOL_SPOOL=off）
+# 2. 启动中继（默认 standard / 256m；关闭暂存加 SYNCTOOL_SPOOL=off，磁盘瞬态包裹粉碎加 SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true）
 SYNCTOOL_PUBLIC_HOST=1.2.3.4 docker compose up -d
 ```
 > 若不使用 `docker compose` 而直接 `docker run`，请同样挂载 Docker 命名卷 `-v synctool_data:/data`（避免宿主机新建空 `./data` 属主为 `root` 导致容器内非特权 `USER 65532:65532` 无写权限或产生双份密钥），官方多架构镜像发布于 Docker Hub：`bbplin/synctool:latest`。
