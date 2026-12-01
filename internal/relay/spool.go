@@ -73,7 +73,9 @@ type mailboxDiskMeta struct {
 type itemDiskMeta struct {
 	ItemID             string          `json:"item_id"`
 	MailboxID          string          `json:"mailbox_id"`
-	SealedHeader       string          `json:"sealed_header"`
+	SealedHeader       string          `json:"sealed_header,omitempty"`
+	EphemeralWrapped   bool            `json:"ephemeral_wrapped,omitempty"`
+	WrappedHeaderB64   string          `json:"wrapped_header_b64,omitempty"`
 	DeclaredTotalBytes int64           `json:"declared_total_bytes"`
 	Committed          bool            `json:"committed"`
 	CreatedAt          int64           `json:"created_at"`
@@ -92,6 +94,11 @@ type spoolItem struct {
 	id                 string
 	mailboxID          string
 	sealedHeader       string
+	ephemeralWrapped   bool
+	ephemeralWrapKey   [32]byte
+	wrappedHeaderRaw   []byte
+	nextWriteSeq       uint64
+	chunkWriteSeq      map[chunkKey]uint64
 	declaredTotalBytes int64
 	committed          bool
 	destroyed          bool
@@ -121,6 +128,7 @@ type mailboxRecord struct {
 type SpoolStore struct {
 	mu                     sync.Mutex
 	backend                SpoolBackend
+	ephemeralWrap          bool
 	rootDir                string
 	maxTotalBytes          int64
 	maxMailboxBytes        int64
@@ -144,6 +152,7 @@ type SpoolStore struct {
 func NewSpoolStore(cfg ResolvedConfig, bw *BandwidthLimiter, onActivity func()) (*SpoolStore, error) {
 	s := &SpoolStore{
 		backend:                cfg.SpoolMode,
+		ephemeralWrap:          cfg.SpoolMode == SpoolDisk && cfg.SpoolEphemeralWrap,
 		maxTotalBytes:          cfg.Preset.SpoolMaxTotalBytes,
 		maxMailboxBytes:        cfg.Preset.SpoolMaxMailboxBytes,
 		maxItemBytes:           cfg.Preset.SpoolMaxItemBytes,
@@ -296,6 +305,11 @@ func (s *SpoolStore) loadFromDisk(now time.Time) error {
 					_ = os.RemoveAll(itemPath)
 					continue
 				}
+				if im.EphemeralWrapped {
+					// RAM-only wrap keys from prior runs are gone; purge wrapped remnants immediately on startup.
+					_ = os.RemoveAll(itemPath)
+					continue
+				}
 
 				expiresAt := time.Unix(im.ExpiresAt, 0)
 				uploadExp := time.Unix(im.UploadExpiresAt, 0)
@@ -444,7 +458,6 @@ func (s *SpoolStore) persistItemLocked(it *spoolItem) error {
 	meta := itemDiskMeta{
 		ItemID:             it.id,
 		MailboxID:          it.mailboxID,
-		SealedHeader:       it.sealedHeader,
 		DeclaredTotalBytes: it.declaredTotalBytes,
 		Committed:          it.committed,
 		CreatedAt:          it.createdAt.Unix(),
@@ -452,6 +465,12 @@ func (s *SpoolStore) persistItemLocked(it *spoolItem) error {
 		UploadExpiresAt:    it.uploadExpiresAt.Unix(),
 		ExpiresAt:          it.expiresAt.Unix(),
 		Parts:              it.partOrder,
+	}
+	if it.ephemeralWrapped {
+		meta.EphemeralWrapped = true
+		meta.WrappedHeaderB64 = base64.RawURLEncoding.EncodeToString(it.wrappedHeaderRaw)
+	} else {
+		meta.SealedHeader = it.sealedHeader
 	}
 	data, err := json.Marshal(meta)
 	if err != nil {
@@ -655,6 +674,10 @@ func (s *SpoolStore) ListItems(mailboxID string, now time.Time) (MailboxListResp
 	items := make([]MailboxItemSummary, 0)
 	for _, it := range s.items {
 		if it.mailboxID == mailboxID && it.committed && !it.destroyed && now.Before(it.expiresAt) {
+			hdrB64, herr := it.sealedHeaderForListLocked()
+			if herr != nil {
+				continue
+			}
 			partsCopy := make([]SpoolPartSpec, len(it.partOrder))
 			copy(partsCopy, it.partOrder)
 			items = append(items, MailboxItemSummary{
@@ -662,7 +685,7 @@ func (s *SpoolStore) ListItems(mailboxID string, now time.Time) (MailboxListResp
 				CreatedAt:    it.createdAt.Unix(),
 				ExpiresAt:    it.expiresAt.Unix(),
 				TotalBytes:   it.declaredTotalBytes,
-				SealedHeader: it.sealedHeader,
+				SealedHeader: hdrB64,
 				Parts:        partsCopy,
 			})
 		}
@@ -749,6 +772,7 @@ func (s *SpoolStore) destroyItemLocked(it *spoolItem) {
 		return
 	}
 	it.destroyed = true
+	it.shredSecretsLocked()
 	delete(s.items, it.id)
 	if mb, ok := s.mailboxes[it.mailboxID]; ok {
 		mb.usedBytes -= it.declaredTotalBytes
