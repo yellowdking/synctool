@@ -30,6 +30,8 @@ services:
       SYNCTOOL_PROFILE: "${SYNCTOOL_PROFILE:-standard}"
       # 离线暂存总开关：auto（按档位自动）| off（手动彻底关闭离线暂存，仅保留实时零落盘管道）| memory | disk
       SYNCTOOL_SPOOL: "${SYNCTOOL_SPOOL:-auto}"
+      # 可选：磁盘暂存纯内存 32B 瞬态密钥包裹（ACK/过期即抹零抗快照残留；重启时未领离线包裹自动作废）
+      SYNCTOOL_SPOOL_EPHEMERAL_WRAP: "${SYNCTOOL_SPOOL_EPHEMERAL_WRAP:-false}"
       SYNCTOOL_TLS: "selfsigned"
       SYNCTOOL_DATA_DIR: "/data"
       # 可选：允许跨源浏览器/PWA 访问的精确 Origin 列表（逗号分隔或 *；默认留空零 CORS 头保持隐身）

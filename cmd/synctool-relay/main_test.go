@@ -221,3 +221,27 @@ func TestCertRotateReuseKeyStageNextPromoteSANInheritanceAndCertHealthcheckSNI(t
 		t.Fatalf("expected ServerName derived from --public-host override.example.com, got %q", sn)
 	}
 }
+
+func TestSpoolEphemeralWrapCLIFlagAndEnv(t *testing.T) {
+	cfgDefault, err := parseConfigFlags("serve", nil)
+	if err != nil || cfgDefault.SpoolEphemeralWrap {
+		t.Fatalf("expected default SpoolEphemeralWrap=false, got %v (err=%v)", cfgDefault.SpoolEphemeralWrap, err)
+	}
+
+	t.Setenv("SYNCTOOL_SPOOL_EPHEMERAL_WRAP", "true")
+	cfgEnv, err := parseConfigFlags("serve", nil)
+	if err != nil || !cfgEnv.SpoolEphemeralWrap {
+		t.Fatalf("expected env SYNCTOOL_SPOOL_EPHEMERAL_WRAP=true, got %v (err=%v)", cfgEnv.SpoolEphemeralWrap, err)
+	}
+
+	cfgOverrideFalse, err := parseConfigFlags("serve", []string{"--spool-ephemeral-wrap=false"})
+	if err != nil || cfgOverrideFalse.SpoolEphemeralWrap {
+		t.Fatalf("expected --spool-ephemeral-wrap=false to override env, got %v (err=%v)", cfgOverrideFalse.SpoolEphemeralWrap, err)
+	}
+	t.Setenv("SYNCTOOL_SPOOL_EPHEMERAL_WRAP", "")
+
+	cfgFlagTrue, err := parseConfigFlags("serve", []string{"--spool", "disk", "--spool-ephemeral-wrap"})
+	if err != nil || !cfgFlagTrue.SpoolEphemeralWrap || cfgFlagTrue.Spool != relay.SpoolDisk {
+		t.Fatalf("expected --spool-ephemeral-wrap=true with --spool=disk, got %+v (err=%v)", cfgFlagTrue, err)
+	}
+}

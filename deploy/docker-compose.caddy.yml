@@ -32,6 +32,8 @@ services:
       SYNCTOOL_PROFILE: "${SYNCTOOL_PROFILE:-standard}"
       # 可手动设为 off 彻底关闭离线暂存：SYNCTOOL_SPOOL=off
       SYNCTOOL_SPOOL: "${SYNCTOOL_SPOOL:-auto}"
+      # 可选：磁盘暂存纯内存 32B 瞬态密钥包裹（ACK/过期即抹零抗快照残留；重启时未领离线包裹自动作废）
+      SYNCTOOL_SPOOL_EPHEMERAL_WRAP: "${SYNCTOOL_SPOOL_EPHEMERAL_WRAP:-false}"
       # 由前置 Caddy 终止 HTTPS，中继内网仅信任反代网段
       SYNCTOOL_TLS: "off"
       SYNCTOOL_TRUSTED_PROXIES: "127.0.0.1/32,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16,::1/128,fc00::/7"
