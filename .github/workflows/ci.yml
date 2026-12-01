@@ -3,6 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "VERSION"
+      - ".github/workflows/release.yml"
   pull_request:
     branches: [main]
 
@@ -98,7 +101,7 @@ jobs:
 
   swift-test:
     name: Swift SDK Golden Vectors, Live Relay E2E & iOS Simulator Build
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
