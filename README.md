@@ -286,7 +286,7 @@ for item in previews {
 1. **反社工铁律（跨城无摄像头传人时）**：面对面优先扫 QR 码；必须手输明码时，**8 位房间明码与 6 位 SAS 核验码切勿发在同一个微信/QQ 对话框**（建议文字发明码，语音/电话核对 6 位 SAS 并由发件端输入验证）。
 2. **严禁注册系统全局 Deep Link**：将 `synctool` 嵌入移动端（Android/iOS）或桌面端 App 时，**不要**向操作系统注册全局 `synctool://` 协议拉起；请仅在应用内扫码器或受控粘贴框中解析 URI，且严禁把含 `#k=` / `#s=` 的 URI 打印到日志或崩溃上报。
 3. **浏览器 vs 裸 IP 证书边界**：浏览器 / PWA 沙箱仅允许通过域名有效 HTTPS（`system_ca`，推荐使用 `deploy/docker-compose.caddy.yml`）连接；裸 IP 自建证书（`spki_pin`）适用于 Go / Node / Electron / 移动端原生客户端。
-4. **730 天自签证书无感轮换（支持同钥续期与双指纹零停机切换）**：为兼容 Apple（iOS/macOS ≤ 825 天）叶证书红线，自签证书有效期锁定 2 年；剩余 `< 30 天` 时 SDK 与 `synctool ping` 会主动预警。日常到期续签可执行 `synctool-relay cert-rotate --reuse-key`（复用现有 P-256 私钥签发新 730 天证书，**SPKI `pin` 不变，客户端零重配**）；如需轮换私钥，先执行 `synctool-relay cert-rotate --stage-next` 分发含 `pin=<cur>,<next>` 的双指纹 URI，待客户端升级后再执行 `synctool-relay cert-rotate --promote-staged` 并发送 `SIGHUP` 热加载即可零停机切换。
+4. **730 天自签证书自动续期与热重载**：为兼容 Apple 平台（≤ 825 天）叶证书上限，自签证书有效期锁定 730 天，且默认开启 `--tls-auto-renew`（`SYNCTOOL_TLS_AUTO_RENEW=true`）：剩余 `≤ 30 天` 时中继自动复用现有 P-256 私钥签发新 730 天证书，**SPKI `pin` 不变，客户端零重配**；手动轮换仍支持 `synctool-relay cert-rotate --reuse-key` 或 `--stage-next` / `--promote-staged` 双指纹平滑切换。使用外部证书（`--tls=cert`）时，中继每 `60s` 自动检测磁盘证书/私钥变更并热重载（同时保留 `SIGHUP` 支持）。
 5. **移动端传输大视频提示**：iOS 切后台约 30 秒会被系统挂起，Android 建议在 Foreground Service / WorkManager 中执行大视频续传；传输大视频时建议保持前台，若中途断网或切后台，切回后会自动从已保存的分片 checkpoint 断点续传。
 
 ---
