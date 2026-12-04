@@ -5,6 +5,7 @@ import { loadNodeFs } from '#node-platform';
 import { b64uToBytes, bytesToB64u, bytesToHex, randomBytes } from './crypto.js';
 import { ErrorCode, SyncError } from './envelope.js';
 import {
+  DEFAULT_SEEN_MAX_CAPACITY,
   DEFAULT_SEEN_MIN_CAPACITY,
   DEFAULT_SEEN_RETENTION_SEC,
   normalizeStoredRelayProfile,
@@ -80,7 +81,7 @@ function normalizeParsedState(parsed) {
 export class NodeFileKeyStore {
   /**
    * @param {string} dirPath
-   * @param {{ seenRetentionSec?: number, seenMinCapacity?: number }} [options]
+   * @param {{ seenRetentionSec?: number, seenMinCapacity?: number, seenMaxCapacity?: number }} [options]
    */
   constructor(dirPath, options = {}) {
     if (typeof dirPath !== 'string' || !dirPath.trim()) {
@@ -88,7 +89,8 @@ export class NodeFileKeyStore {
     }
     this._dir = dirPath;
     this._seenRetentionSec = options.seenRetentionSec ?? DEFAULT_SEEN_RETENTION_SEC;
-    this._seenMinCapacity = options.seenMinCapacity ?? DEFAULT_SEEN_MIN_CAPACITY;
+    this._seenMinCapacity = Math.max(0, options.seenMinCapacity ?? DEFAULT_SEEN_MIN_CAPACITY);
+    this._seenMaxCapacity = Math.max(this._seenMinCapacity, options.seenMaxCapacity ?? DEFAULT_SEEN_MAX_CAPACITY);
     this._state = null;
     this._lastMtimeMs = -1;
     this._queue = Promise.resolve();
@@ -252,7 +254,7 @@ export class NodeFileKeyStore {
         const generated = randomBytes(32);
         fresh.master_seed_b64u = bytesToB64u(generated);
         await this._persist(fs, path);
-        return new Uint8Array(generated);
+        return generated;
       });
     });
   }
@@ -377,17 +379,19 @@ export class NodeFileKeyStore {
         const keys = Object.keys(st.seen_msgs);
         if (keys.length > this._seenMinCapacity) {
           const cutoff = seenAt - this._seenRetentionSec;
-          const sorted = keys.map((k) => st.seen_msgs[k]).sort((a, b) => (a.seen_at ?? 0) - (b.seen_at ?? 0));
+          const sorted = keys.map((k) => st.seen_msgs[k]).sort(
+            (a, b) => ((a.seen_at ?? 0) - (b.seen_at ?? 0)) || ((a.created_at ?? 0) - (b.created_at ?? 0)) || String(a.msg_id).localeCompare(String(b.msg_id)),
+          );
           let count = keys.length;
           for (const entry of sorted) {
-            if (count <= this._seenMinCapacity) break;
-            if ((entry.seen_at ?? 0) < cutoff) {
-              if (typeof entry.created_at === 'number' && entry.created_at > (st.replay_watermark_ts ?? 0)) {
-                st.replay_watermark_ts = entry.created_at;
-              }
-              delete st.seen_msgs[entry.msg_id];
-              count--;
+            const overMax = count > this._seenMaxCapacity;
+            if (!overMax && count <= this._seenMinCapacity) break;
+            if (!overMax && (entry.seen_at ?? 0) >= cutoff) break;
+            if (typeof entry.created_at === 'number' && entry.created_at > (st.replay_watermark_ts ?? 0)) {
+              st.replay_watermark_ts = entry.created_at;
             }
+            delete st.seen_msgs[entry.msg_id];
+            count--;
           }
         }
         await this._persist(fs, path);
