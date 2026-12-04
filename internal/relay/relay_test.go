@@ -663,3 +663,91 @@ func TestModeADirectPipeSenderBeforeJoin(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRoomControlRingCompactionAndPipePeerAbortUnblock(t *testing.T) {
+	srv, _, cli, clk := newTestServerAndClient(t, func(c *Config) {
+		c.Profile = ProfileStandard
+		c.Spool = SpoolOff
+		c.RendezvousTimeout = 2 * time.Second
+		c.StallTimeout = 10 * time.Second // Long stall timeout to prove immediate peer-abort wakeup!
+	})
+
+	// 1. ControlMsgs ring compaction: >32 control messages keeps len==16 and cap bounded.
+	r, body := cli.do(http.MethodPost, "/v1/rooms", reqOpts{body: []byte(`{"room_id":"C2R4N6G8"}`)})
+	if r.StatusCode != http.StatusCreated {
+		t.Fatalf("create room failed: %d %s", r.StatusCode, body)
+	}
+	var cr RoomCreateResult
+	_ = json.Unmarshal(body, &cr)
+	r, body = cli.do(http.MethodPost, "/v1/rooms/C2R4N6G8/join", reqOpts{body: []byte(`{}`)})
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("join failed: %d %s", r.StatusCode, body)
+	}
+	var jn RoomJoinResult
+	_ = json.Unmarshal(body, &jn)
+
+	for i := 0; i < 40; i++ {
+		msgB64 := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"n":%d}`, i)))
+		pr, pb := cli.do(http.MethodPost, "/v1/rooms/C2R4N6G8/messages", reqOpts{
+			roomToken: cr.SenderToken,
+			body:      []byte(fmt.Sprintf(`{"kind":"control","msg_b64":%q}`, msgB64)),
+		})
+		if pr.StatusCode != http.StatusOK {
+			t.Fatalf("post control #%d failed: %d %s", i, pr.StatusCode, pb)
+		}
+	}
+	srv.rooms.mu.Lock()
+	roomObj := srv.rooms.rooms["C2R4N6G8"]
+	ringLen, ringCap := len(roomObj.ControlMsgs), cap(roomObj.ControlMsgs)
+	firstSeq, lastSeq := roomObj.ControlMsgs[0].seq, roomObj.ControlMsgs[ringLen-1].seq
+	srv.rooms.mu.Unlock()
+	if ringLen != MaxControlRingSize || ringCap > MaxControlRingSize*2 || firstSeq != 25 || lastSeq != 40 {
+		t.Fatalf("unexpected ring buffer state: len=%d cap=%d seq=%d..%d", ringLen, ringCap, firstSeq, lastSeq)
+	}
+
+	// 2. PipeHub immediate unblock when receiver abruptly disconnects mid-stream (must NOT wait 10s stallTimeout).
+	pr, pw := io.Pipe()
+	putDone := make(chan time.Duration, 1)
+	start := time.Now()
+	go func() {
+		putPath := fmt.Sprintf("/v1/pipe/%s/parts/0/chunks/0", cr.PipeID)
+		tsStr := strconv.FormatInt(clk.Now().Unix(), 10)
+		nonce := randNonceHex(t)
+		req, _ := http.NewRequest(http.MethodPut, cli.baseURL+putPath, pr)
+		req.ContentLength = 65536
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set(HeaderSyncTS, tsStr)
+		req.Header.Set(HeaderSyncNonce, nonce)
+		req.Header.Set(HeaderSyncSig, ComputeRelaySig(cli.hmacKey, http.MethodPut, putPath, tsStr, nonce, StreamBodyBinding(65536), ""))
+		req.Header.Set(HeaderSyncRoomToken, cr.SenderToken)
+		if resp, err := cli.http.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
+		putDone <- time.Since(start)
+	}()
+
+	getPath := fmt.Sprintf("/v1/pipe/%s/parts/0/chunks/0", cr.PipeID)
+	tsStr := strconv.FormatInt(clk.Now().Unix(), 10)
+	gNonce := randNonceHex(t)
+	gReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+getPath, nil)
+	gReq.Header.Set(HeaderSyncTS, tsStr)
+	gReq.Header.Set(HeaderSyncNonce, gNonce)
+	gReq.Header.Set(HeaderSyncSig, ComputeRelaySig(cli.hmacKey, http.MethodGet, getPath, tsStr, gNonce, EmptyBodySHA256Binding, ""))
+	gReq.Header.Set(HeaderSyncRoomToken, jn.ReceiverToken)
+	gResp, err := cli.http.Do(gReq)
+	if err != nil {
+		t.Fatalf("pipe GET failed: %v", err)
+	}
+	_, _ = pw.Write(bytes.Repeat([]byte("P"), 1024))
+	buf := make([]byte, 1024)
+	if _, err := io.ReadFull(gResp.Body, buf); err != nil {
+		t.Fatalf("read initial pipe bytes failed: %v", err)
+	}
+	// Abruptly close receiver body while sender writer is stalled waiting to write more bytes.
+	_ = gResp.Body.Close()
+	elapsed := <-putDone
+	_ = pw.Close()
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected abrupt receiver disconnect to unblock sender PUT promptly (<2s), took %v", elapsed)
+	}
+}
