@@ -6,31 +6,141 @@ import com.yellowdking.synctool.crypto.Handshake
 import com.yellowdking.synctool.crypto.KeysAndAuth
 import com.yellowdking.synctool.crypto.SealedHeader
 import com.yellowdking.synctool.crypto.SealedHeaderOpenResult
-import com.yellowdking.synctool.crypto.StreamCipher
 import com.yellowdking.synctool.envelope.DirectRoomInitPayload
 import com.yellowdking.synctool.envelope.ErrorCode
 import com.yellowdking.synctool.envelope.ManifestCodec
 import com.yellowdking.synctool.envelope.PairOffer
+import com.yellowdking.synctool.envelope.ParcelInput
 import com.yellowdking.synctool.envelope.PartLayout
 import com.yellowdking.synctool.envelope.PipeAckPayload
 import com.yellowdking.synctool.envelope.PipeStartPayload
 import com.yellowdking.synctool.envelope.ReceivedParcel
 import com.yellowdking.synctool.envelope.SyncError
 import com.yellowdking.synctool.envelope.SyncUri
-import com.yellowdking.synctool.envelope.TransferEvent
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.InputStream
-import java.io.OutputStream
 import java.nio.charset.StandardCharsets
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonPrimitive
 
 // --- Mode A Live Pipe Send & Receive ---
+
+internal suspend fun SyncClient.startOneShotSendInternal(
+    st: SyncClient.InitializedState,
+    parcel: ParcelInput,
+    options: PairOptions,
+): SendResult {
+    val caps = capabilities()
+    val blocksPerChunk = caps.streaming.blocksPerChunk.takeIf { it > 0 } ?: 16
+    val prep = prepareParcel(st, parcel, blocksPerChunk)
+    try {
+        val sess = runInitiatorHandshake(st, Handshake.PURPOSE_ONESHOT, options)
+        val (p0Key, p0Np) = Handshake.deriveOneshotPart0Keys(sess.hs.sessionKey, prep.msgIdRaw)
+        val (ctrlKey, ctrlNp) = Handshake.derivePipeCtrlKeys(sess.hs.th, sess.hs.sessionKey)
+        try {
+            val startCmd = ManifestCodec.json.encodeToString(
+                PipeStartPayload.serializer(),
+                PipeStartPayload(
+                    msgId = prep.msgId,
+                    blocksPerChunk = blocksPerChunk,
+                    parts = prep.parts,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8)
+            val startCt = Handshake.sealPipeCtrl(ctrlKey, ctrlNp, sess.hs.th, 0L, startCmd)
+            val ctrlFrame = ManifestCodec.json.encodeToString(
+                PipeCtrlWire.serializer(),
+                PipeCtrlWire(ctrlSeq = 0L, ct = KeysAndAuth.b64uEncode(startCt)),
+            ).toByteArray(StandardCharsets.UTF_8)
+            sess.lastSeq = postRoomMessage(sess.roomId, sess.token, "control", ctrlFrame)
+
+            try {
+                uploadAllPipeParts(sess.pipeId, sess.token, prep, p0Key, p0Np, blocksPerChunk, options.onProgress)
+            } catch (t: Throwable) {
+                closeRoomBestEffort(sess.roomId, sess.token, "cancelled")
+                throw t
+            }
+
+            val (ackWire, _) = waitForPeerRoomMessage(sess.roomId, sess.token, "receiver", sess.lastSeq)
+            verifyOneshotPipeAck(sess, ctrlKey, ctrlNp, ackWire, prep.msgId)
+            closeRoomBestEffort(sess.roomId, sess.token, "completed")
+            return SendResult(
+                mode = DeliveryMode.PIPE,
+                msgId = prep.msgId,
+                roomId = sess.roomId,
+                totalBytes = prep.totalEnc,
+            )
+        } finally {
+            KeysAndAuth.zeroBytes(p0Key, p0Np, ctrlKey, ctrlNp)
+            sess.hs.zero()
+        }
+    } finally {
+        prep.zero()
+    }
+}
+
+internal suspend fun SyncClient.receiveFromRoomInternal(
+    st: SyncClient.InitializedState,
+    pairInput: String,
+    options: ReceiveOptions,
+    handler: (suspend (ReceivedParcel) -> Unit)?,
+): ReceivedParcel {
+    val (roomId, oob) = parseRoomInput(pairInput)
+    try {
+        val (joined, rawM1) = joinAndReadRawM1(roomId)
+        val probe = try {
+            ManifestCodec.json.decodeFromString(
+                RoomM1Probe.serializer(),
+                String(rawM1, StandardCharsets.UTF_8),
+            )
+        } catch (_: Exception) {
+            closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+            throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid room M1 frame")
+        }
+        if (probe.protoV > 1) {
+            closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+            throw SyncError(
+                code = ErrorCode.ERR_UNSUPPORTED_VERSION,
+                rawMessage = "unsupported room M1 proto_v ${probe.protoV}",
+                rawDetails = mapOf(
+                    "proto_v" to JsonPrimitive(probe.protoV),
+                    "supported_proto_v" to JsonPrimitive(1),
+                ),
+            )
+        }
+        if (probe.protoV != 1) {
+            closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+            throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid room M1 proto_v")
+        }
+
+        if (probe.mode == Handshake.MODE_DIRECT && probe.purpose == Handshake.PURPOSE_DIRECT) {
+            val initPayload = try {
+                ManifestCodec.json.decodeFromString(
+                    DirectRoomInitPayload.serializer(),
+                    String(rawM1, StandardCharsets.UTF_8),
+                )
+            } catch (_: Exception) {
+                closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+                throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid direct M1 payload")
+            }
+            return receiveDirectJoined(st, joined, initPayload, options, handler)
+        }
+
+        val m1 = try {
+            ManifestCodec.json.decodeFromString(
+                HsM1Wire.serializer(),
+                String(rawM1, StandardCharsets.UTF_8),
+            )
+        } catch (_: Exception) {
+            closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+            throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "invalid handshake M1")
+        }
+        if (m1.purpose != Handshake.PURPOSE_ONESHOT) {
+            closeRoomBestEffort(roomId, joined.receiverToken, "verify_failed")
+            throw SyncError(ErrorCode.ERR_INVALID_STATE, rawMessage = "unexpected room purpose for receive")
+        }
+        return receiveOneShotJoined(st, joined, m1, oob, options, handler)
+    } finally {
+        KeysAndAuth.zeroBytes(oob)
+    }
+}
 
 internal suspend fun SyncClient.verifyOneshotPipeAck(
     sess: ActiveRoomSession,
@@ -116,7 +226,7 @@ internal suspend fun SyncClient.receiveOneShotJoined(
             closeRoomBestEffort(sess.roomId, sess.token, "verify_failed")
             throw SyncError(ErrorCode.ERR_CRYPTO_DECRYPT_FAILED, rawMessage = "parse pipe_start JSON")
         }
-        if (startCmd.op != "pipe_start" || !KeysAndAuth.isLowerHex(startCmd.msgId, 32)) {
+        if (startCmd.op != "pipe_start" || !KeysAndAuth.isLowerHex(startCmd.msgId, 32) || startCmd.blocksPerChunk <= 0) {
             closeRoomBestEffort(sess.roomId, sess.token, "verify_failed")
             throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "invalid pipe_start payload")
         }
@@ -127,7 +237,8 @@ internal suspend fun SyncClient.receiveOneShotJoined(
             val parcel = try {
                 downloadAndDeliverPipeParcel(
                     st, sess.pipeId, sess.token, msgIdRaw, startCmd.msgId,
-                    p0Key, p0Np, opened = null, parts = startCmd.parts, options = options, handler = handler,
+                    p0Key, p0Np, opened = null, parts = startCmd.parts,
+                    blocksPerChunk = startCmd.blocksPerChunk, options = options, handler = handler,
                 )
             } catch (t: Throwable) {
                 closeRoomBestEffort(sess.roomId, sess.token, "cancelled")
@@ -141,7 +252,6 @@ internal suspend fun SyncClient.receiveOneShotJoined(
                 PipeCtrlWire.serializer(),
                 PipeCtrlWire(ctrlSeq = 1L, ct = KeysAndAuth.b64uEncode(ackCt)),
             ).toByteArray(StandardCharsets.UTF_8)
-            // Post pipe_ack and let Sender read it before closing the room (avoiding relay RoomManager.Close message wipe race).
             postRoomMessage(sess.roomId, sess.token, "control", ackFrame)
             return parcel
         } finally {
@@ -162,6 +272,10 @@ internal suspend fun SyncClient.receiveDirectJoined(
 ): ReceivedParcel {
     val roomId = joined.roomId
     val token = joined.receiverToken
+    if (initPayload.blocksPerChunk <= 0) {
+        closeRoomBestEffort(roomId, token, "verify_failed")
+        throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "invalid direct blocks_per_chunk")
+    }
     val hdrBytes = try {
         KeysAndAuth.b64uDecode(initPayload.sealedHeader)
     } catch (_: Exception) {
@@ -180,12 +294,22 @@ internal suspend fun SyncClient.receiveDirectJoined(
         throw t
     }
 
-    claimInFlightMsgId(opened.msgId)
+    var claimed = false
     try {
+        claimInFlightMsgId(opened.msgId)
+        claimed = true
+        if (keyStore.hasSeenMsgId(opened.msgId)) {
+            throw SyncError(
+                code = ErrorCode.ERR_MSG_REPLAY_DETECTED,
+                rawMessage = "msg_id already processed (replay rejected)",
+                rawDetails = mapOf("msg_id" to JsonPrimitive(opened.msgId)),
+            )
+        }
         val parcel = try {
             downloadAndDeliverPipeParcel(
                 st, joined.pipeId, token, opened.msgIdRaw, opened.msgId,
-                opened.part0Key, opened.part0NoncePrefix, opened, initPayload.parts, options, handler,
+                opened.part0Key, opened.part0NoncePrefix, opened, initPayload.parts,
+                blocksPerChunk = initPayload.blocksPerChunk, options = options, handler = handler,
             )
         } catch (se: SyncError) {
             val reason = if (se.isSecurityAlert || se.isAuthError) "verify_failed" else "cancelled"
@@ -203,11 +327,10 @@ internal suspend fun SyncClient.receiveDirectJoined(
             PipeAckPayload(msgId = opened.msgId, ackMac = KeysAndAuth.b64uEncode(ackMac)),
         ).toByteArray(StandardCharsets.UTF_8)
         KeysAndAuth.zeroBytes(ackMac)
-        // Post direct pipe_ack and let Sender verify it before closing the room (avoiding relay RoomManager.Close message wipe race).
         postRoomMessage(roomId, token, "control", ackBytes)
         return parcel
     } finally {
-        releaseInFlightMsgId(opened.msgId)
+        if (claimed) releaseInFlightMsgId(opened.msgId)
         opened.zero()
     }
 }
@@ -301,6 +424,7 @@ internal suspend fun SyncClient.downloadAndDeliverPipeParcel(
     p0Np7: ByteArray,
     opened: SealedHeaderOpenResult?,
     parts: List<PartLayout>,
+    blocksPerChunk: Int,
     options: ReceiveOptions,
     handler: (suspend (ReceivedParcel) -> Unit)?,
 ): ReceivedParcel {
@@ -345,6 +469,7 @@ internal suspend fun SyncClient.downloadAndDeliverPipeParcel(
         st = st, itemId = "", expiresAt = 0L, msgIdRaw16 = msgIdRaw16, manifest = manifest,
         partMap = partMap, totalBytes = totalBytes, initialDoneBytes = p0Layout.totalBytes,
         mode = DeliveryMode.PIPE,
+        blocksPerChunk = blocksPerChunk,
         streamChunkToSink = { partId, txIdx, sink -> streamPipeChunk(pipeId, recvToken, partId, txIdx, sink) },
         onProgress = options.onProgress,
     )
@@ -352,370 +477,4 @@ internal suspend fun SyncClient.downloadAndDeliverPipeParcel(
     val parcel = ReceivedParcel(manifest = manifest, blobs = receivedBlobs)
     handler?.invoke(parcel)
     return parcel
-}
-
-// --- O(1)-Heap Chunk Streaming Engine ---
-
-internal suspend fun SyncClient.uploadAllPipeParts(
-    pipeId: String,
-    senderToken: String,
-    prep: PreparedParcel,
-    p0Key: ByteArray,
-    p0Np: ByteArray,
-    blocksPerChunk: Int,
-    onProgress: ((TransferEvent) -> Unit)?,
-) {
-    uploadAllParcelParts(DeliveryMode.PIPE, prep, p0Key, p0Np, blocksPerChunk, onProgress) { partId, txIdx, chunkBytes ->
-        val path = "/v1/pipe/$pipeId/parts/$partId/chunks/$txIdx"
-        var peerTimeoutRetries = 0
-        val maxRetries = if (partId == 0 && txIdx == 0) 6 else 2
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            try {
-                transport.doSignedWithSkewRetry(
-                    method = "PUT",
-                    pathAndQuery = path,
-                    bodyBytes = null,
-                    opts = RequestAuthOptions(
-                        contentType = "application/octet-stream", roomToken = senderToken,
-                        isStream = true, streamLength = chunkBytes.size.toLong(),
-                        streamFactory = { ByteArrayInputStream(chunkBytes) },
-                    ),
-                )
-                break
-            } catch (se: SyncError) {
-                if (se.code == ErrorCode.ERR_PIPE_PEER_TIMEOUT && peerTimeoutRetries < maxRetries) {
-                    peerTimeoutRetries++
-                    delay(50L)
-                    continue
-                }
-                throw se
-            }
-        }
-    }
-}
-
-internal suspend fun SyncClient.uploadAllParcelParts(
-    mode: String,
-    prep: PreparedParcel,
-    p0Key: ByteArray,
-    p0Np: ByteArray,
-    blocksPerChunk: Int,
-    onProgress: ((TransferEvent) -> Unit)?,
-    putChunk: suspend (partId: Int, txIdx: Int, chunkBytes: ByteArray) -> Unit,
-) {
-    var totalSent = 0L
-    val startedAtNs = System.nanoTime()
-
-    fun emitProgress(partId: Int, partDone: Long, partTotal: Long) {
-        onProgress ?: return
-        val elapsedSec = ((System.nanoTime() - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.001)
-        val bps = (totalSent / elapsedSec).toLong()
-        onProgress(
-            TransferEvent(
-                stage = "transferring", direction = "send", mode = mode, msgId = prep.msgId,
-                partId = partId, partsTotal = prep.parts.size, bytesDone = totalSent, bytesTotal = prep.totalEnc,
-                partBytesDone = partDone, partBytesTotal = partTotal, speedBps = bps,
-            )
-        )
-    }
-
-    var p0Done = 0L
-    val p0Total = prep.parts[0].totalBytes
-    streamUploadPart(
-        ByteArrayInputStream(prep.manifestPad), prep.manifestPad.size.toLong(),
-        p0Key, p0Np, prep.msgIdRaw, 0, blocksPerChunk,
-    ) { txIdx, chunk ->
-        putChunk(0, txIdx, chunk)
-        p0Done += chunk.size
-        totalSent += chunk.size
-        emitProgress(0, p0Done, p0Total)
-    }
-
-    for ((i, b) in prep.blobs.withIndex()) {
-        val (encKey, np) = StreamCipher.deriveBlobPartKeys(prep.msgIdRaw, b.partId, b.blobKey32)
-        try {
-            val (stream, _) = b.input.openStream()
-            val partTotal = prep.parts[i + 1].totalBytes
-            var partDone = 0L
-            stream.use { ins ->
-                streamUploadPart(ins, b.desc.size, encKey, np, prep.msgIdRaw, b.partId, blocksPerChunk) { txIdx, chunk ->
-                    putChunk(b.partId, txIdx, chunk)
-                    partDone += chunk.size
-                    totalSent += chunk.size
-                    emitProgress(b.partId, partDone, partTotal)
-                }
-            }
-        } finally {
-            KeysAndAuth.zeroBytes(encKey, np)
-        }
-    }
-}
-
-internal suspend fun streamUploadPart(
-    input: InputStream,
-    plaintextSize: Long,
-    encKey32: ByteArray,
-    noncePrefix7: ByteArray,
-    msgIdRaw16: ByteArray,
-    partId: Int,
-    blocksPerChunk: Int,
-    putChunk: suspend (txIdx: Int, chunkBytes: ByteArray) -> Unit,
-) {
-    val sc = StreamCipher(encKey32, noncePrefix7, msgIdRaw16, partId)
-    val totalBlocks = StreamCipher.totalBlocks(plaintextSize)
-    val ptBuf = ByteArray(StreamCipher.CHUNK_PLAINTEXT_MAX)
-    val chunkOut = ByteArrayOutputStream(blocksPerChunk * StreamCipher.CHUNK_CIPHERTEXT_MAX)
-    try {
-        var blockIdx = 0u
-        var txIdx = 0
-        while (blockIdx < totalBlocks) {
-            currentCoroutineContext().ensureActive()
-            val isFinal = blockIdx == totalBlocks - 1u
-            val wantPt = if (isFinal) {
-                if (plaintextSize == 0L) 0 else (((plaintextSize - 1L) % StreamCipher.CHUNK_PLAINTEXT_MAX) + 1L).toInt()
-            } else {
-                StreamCipher.CHUNK_PLAINTEXT_MAX
-            }
-            val ptSlice = if (wantPt > 0) {
-                withContext(Dispatchers.IO) {
-                    readExactOrThrow(input, ptBuf, wantPt)
-                }
-                ptBuf.copyOfRange(0, wantPt)
-            } else {
-                ByteArray(0)
-            }
-            val ct = try {
-                sc.sealBlockAt(blockIdx, isFinal, ptSlice)
-            } finally {
-                KeysAndAuth.zeroBytes(ptSlice)
-            }
-            chunkOut.write(ct)
-            blockIdx++
-            val atBoundary = ((blockIdx.toLong() % blocksPerChunk.toLong()) == 0L) || (blockIdx == totalBlocks)
-            if (atBoundary) {
-                val bytes = chunkOut.toByteArray()
-                chunkOut.reset()
-                putChunk(txIdx, bytes)
-                txIdx++
-            }
-        }
-    } finally {
-        KeysAndAuth.zeroBytes(ptBuf)
-        sc.zero()
-    }
-}
-
-private fun readExactOrThrow(input: InputStream, buf: ByteArray, want: Int) {
-    var off = 0
-    while (off < want) {
-        val r = input.read(buf, off, want - off)
-        if (r < 0) {
-            throw SyncError(ErrorCode.ERR_STORAGE_IO, rawMessage = "unexpected EOF while reading blob plaintext")
-        }
-        off += r
-    }
-}
-
-private suspend fun SyncClient.streamPipeChunk(
-    pipeId: String,
-    recvToken: String,
-    partId: Int,
-    txIdx: Int,
-    onSlice: (ByteArray, Int) -> Unit,
-): Long {
-    val path = "/v1/pipe/$pipeId/parts/$partId/chunks/$txIdx"
-    var peerTimeoutRetries = 0
-    val maxRetries = if (partId == 0 && txIdx == 0) 6 else 2
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        val resp = try {
-            transport.openSignedStream(
-                method = "GET",
-                pathAndQuery = path,
-                opts = RequestAuthOptions(roomToken = recvToken),
-            )
-        } catch (se: SyncError) {
-            if (se.code == ErrorCode.ERR_PIPE_PEER_TIMEOUT && peerTimeoutRetries < maxRetries) {
-                peerTimeoutRetries++
-                delay(50L)
-                continue
-            }
-            throw se
-        }
-        return drainResponseStream(resp, onSlice)
-    }
-}
-
-internal suspend fun SyncClient.drainResponseStream(
-    response: okhttp3.Response,
-    onSlice: (ByteArray, Int) -> Unit,
-): Long = withContext(Dispatchers.IO) {
-    response.use { resp ->
-        val ins = resp.body?.byteStream() ?: return@use 0L
-        val buf = ByteArray(32 * 1024)
-        var total = 0L
-        try {
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val n = ins.read(buf)
-                if (n < 0) break
-                if (n > 0) {
-                    onSlice(buf, n)
-                    total += n.toLong()
-                }
-            }
-            total
-        } catch (se: SyncError) {
-            throw se
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            throw transport.classifyIoException(t)
-        }
-    }
-}
-
-/**
- * Decrypts a single transport chunk buffer with strict `ST-P0-2` guards:
- * - Rejects empty chunks
- * - Rejects any bytes after `sawFinal` (`alreadySawFinal` or trailing bytes in the same chunk)
- * - Rejects `blk >= totalBlocks` when `totalBlocks > 0u`
- * - Rejects `UInt.MAX_VALUE` counter wrap-around
- */
-internal fun decryptChunkBufferInto(
-    sc: StreamCipher,
-    chunkBytes: ByteArray,
-    startBlockIdx: UInt,
-    totalBlocks: UInt,
-    isLastTransportChunk: Boolean,
-    alreadySawFinal: Boolean,
-    sink: OutputStream,
-): Pair<UInt, Boolean> {
-    if (chunkBytes.isEmpty()) {
-        throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "empty transport chunk")
-    }
-    if (alreadySawFinal) {
-        throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "unexpected ciphertext after authenticated final block")
-    }
-
-    var off = 0
-    var blk = startBlockIdx
-    var blocksDone = 0u
-    var sawFinal = false
-
-    while (off < chunkBytes.size) {
-        if (sawFinal) {
-            throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "trailing bytes after final STREAM block")
-        }
-        if (totalBlocks > 0u && blk >= totalBlocks) {
-            throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "stream block count exceeded signed manifest blob size")
-        }
-        val rem = chunkBytes.size - off
-        val take = minOf(StreamCipher.CHUNK_CIPHERTEXT_MAX, rem)
-        if (blk == UInt.MAX_VALUE && off + take < chunkBytes.size) {
-            throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "stream block index overflow")
-        }
-
-        val isFinal = when {
-            totalBlocks > 0u -> blk == totalBlocks - 1u
-            isLastTransportChunk && (off + take == chunkBytes.size) -> true
-            else -> false
-        }
-
-        val ctSlice = chunkBytes.copyOfRange(off, off + take)
-        val pt = try {
-            sc.openBlockAt(blk, isFinal, ctSlice)
-        } catch (e: CryptoException) {
-            throw SyncError(ErrorCode.ERR_CRYPTO_DECRYPT_FAILED, rawMessage = "decrypt stream block", rawCause = e)
-        }
-        try {
-            if (pt.isNotEmpty()) {
-                sink.write(pt)
-            }
-        } catch (e: Exception) {
-            throw SyncError(ErrorCode.ERR_STORAGE_IO, rawMessage = "write decrypted block", rawCause = e)
-        } finally {
-            KeysAndAuth.zeroBytes(pt)
-        }
-
-        if (isFinal) {
-            sawFinal = true
-        }
-        off += take
-        blk++
-        blocksDone++
-    }
-    return blocksDone to sawFinal
-}
-
-internal class RollingBlockDecryptor(
-    private val sc: StreamCipher,
-    private val totalBlocks: UInt,
-    initialBlockIdx: UInt,
-    private val sink: OutputStream,
-) {
-    private val blockAccum = ByteArray(StreamCipher.CHUNK_CIPHERTEXT_MAX)
-    private var accumLen = 0
-    var blkIdx: UInt = initialBlockIdx
-        private set
-    var sawFinal: Boolean = false
-        private set
-
-    fun ensureNotFinalBeforeChunk() {
-        if (sawFinal) {
-            throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "extra transport chunks after final STREAM block")
-        }
-    }
-
-    fun feedSlice(slice: ByteArray, len: Int) {
-        var srcOff = 0
-        while (srcOff < len) {
-            if (sawFinal) {
-                throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "trailing bytes after final STREAM block")
-            }
-            val copyN = minOf(StreamCipher.CHUNK_CIPHERTEXT_MAX - accumLen, len - srcOff)
-            System.arraycopy(slice, srcOff, blockAccum, accumLen, copyN)
-            accumLen += copyN
-            srcOff += copyN
-
-            // If we have a full 65,552B block AND this is NOT the final block, decrypt immediately in O(1) RAM!
-            if (accumLen == StreamCipher.CHUNK_CIPHERTEXT_MAX && blkIdx < totalBlocks - 1u) {
-                val pt = try {
-                    sc.openBlockAt(blkIdx, isFinal = false, ciphertext = blockAccum)
-                } catch (e: CryptoException) {
-                    throw SyncError(ErrorCode.ERR_CRYPTO_DECRYPT_FAILED, rawMessage = "decrypt stream block", rawCause = e)
-                }
-                try {
-                    sink.write(pt)
-                } finally {
-                    KeysAndAuth.zeroBytes(pt)
-                }
-                blkIdx++
-                accumLen = 0
-            }
-        }
-    }
-
-    fun finishTransportChunk() {
-        if (accumLen > 0) {
-            if (blkIdx != totalBlocks - 1u) {
-                throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "truncated non-final transport chunk")
-            }
-            val ctFinal = blockAccum.copyOfRange(0, accumLen)
-            val pt = try {
-                sc.openBlockAt(blkIdx, isFinal = true, ciphertext = ctFinal)
-            } catch (e: CryptoException) {
-                throw SyncError(ErrorCode.ERR_CRYPTO_DECRYPT_FAILED, rawMessage = "decrypt final stream block", rawCause = e)
-            }
-            try {
-                if (pt.isNotEmpty()) sink.write(pt)
-            } finally {
-                KeysAndAuth.zeroBytes(pt)
-            }
-            blkIdx++
-            accumLen = 0
-            sawFinal = true
-        }
-    }
 }
