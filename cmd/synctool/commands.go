@@ -587,7 +587,7 @@ func cmdVersion(opts globalOpts, args []string, stdout io.Writer) error {
 }
 
 func printUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, `synctool — zero-trust on-demand encrypted sync CLI (v1)
+	_, _ = fmt.Fprintln(w, `synctool — CLI (v1)
 
 Global flags & environment variables:
   --config <dir>     Keystore/state directory (0700; env: SYNCTOOL_CONFIG)
@@ -600,9 +600,9 @@ Subcommands:
   init               Initialize device identity and connect to a relay (--stdin / --relay-stdin / SYNCTOOL_RELAY)
   ping               Check relay RTT, profile, spool switch, clock skew, and cert expiry
   pair offer|accept  Pair two devices (--stdin or SYNCTOOL_PAIR_URI recommended for accept)
-  send               Send encrypted parcel (--to <device> | --oneshot, --text/--inline-json/--file)
-  recv               Receive Mode A room transfer (--stdin / SYNCTOOL_PAIR_URI) or spool parcel (--item <id>)
-  inbox list|pull|watch  Inspect, pull & burn, or watch Mode B encrypted inbox
+  send               Send parcel (--to <device> | --oneshot, --text/--inline-json/--file)
+  recv               Receive transfer (--stdin / SYNCTOOL_PAIR_URI) or item (--item <id>)
+  inbox list|pull|watch  List, pull, or watch inbox
   device whoami|list|rename|revoke  Manage local identity and trusted devices
   version            Print CLI version and git commit`)
 }
