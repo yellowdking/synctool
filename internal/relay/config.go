@@ -61,8 +61,9 @@ const (
 	StrikeBanDuration  = 15 * time.Minute
 	StrikeDecayWindow  = 1 * time.Minute
 
-	CertValidityDays   = 730
-	CertRotateWarnDays = 30
+	CertValidityDays         = 730
+	CertRotateWarnDays       = 30
+	CertCheckIntervalDefault = 60 * time.Second
 
 	MinAutoDiskFreeBytes     = 256 << 20  // 256 MiB
 	AutoProfileNanoMaxBytes  = 224 << 20  // < 224 MiB -> nano; >= 224 MiB (e.g. 256 MiB) -> standard
@@ -291,6 +292,7 @@ type Config struct {
 	Spool              SpoolBackend
 	SpoolEphemeralWrap bool
 	TLSMode            TLSMode
+	TLSAutoRenew       bool
 	TLSCertPath        string
 	TLSKeyPath         string
 	DataDir            string
@@ -320,6 +322,7 @@ type Config struct {
 	DetectMemLimitsFunc func() (hostMem, cgroupLimit uint64)
 	DiskFreeFunc        func(string) (uint64, bool)
 	NowFunc             func() time.Time
+	CertCheckInterval   time.Duration
 	DisableMemTune      bool
 }
 
@@ -334,11 +337,12 @@ type ResolvedConfig struct {
 
 func DefaultConfig() Config {
 	return Config{
-		ListenAddr: ":54843",
-		Profile:    ProfileAuto,
-		Spool:      SpoolAuto,
-		TLSMode:    TLSSelfSigned,
-		DataDir:    "/data",
+		ListenAddr:   ":54843",
+		Profile:      ProfileAuto,
+		Spool:        SpoolAuto,
+		TLSMode:      TLSSelfSigned,
+		TLSAutoRenew: true,
+		DataDir:      "/data",
 	}
 }
 
@@ -365,6 +369,13 @@ func LoadConfigFromEnv(base Config) (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("SYNCTOOL_TLS")); v != "" {
 		cfg.TLSMode = TLSMode(strings.ToLower(v))
+	}
+	if v := strings.TrimSpace(os.Getenv("SYNCTOOL_TLS_AUTO_RENEW")); v != "" {
+		b, err := parseEnvBool(v)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid SYNCTOOL_TLS_AUTO_RENEW: %q", v)
+		}
+		cfg.TLSAutoRenew = b
 	}
 	if v := strings.TrimSpace(os.Getenv("SYNCTOOL_TLS_CERT")); v != "" {
 		cfg.TLSCertPath = v
@@ -827,6 +838,9 @@ func (c Config) Resolve() (ResolvedConfig, error) {
 	}
 	if rc.NowFunc == nil {
 		rc.NowFunc = time.Now
+	}
+	if rc.CertCheckInterval <= 0 {
+		rc.CertCheckInterval = CertCheckIntervalDefault
 	}
 
 	return rc, nil
