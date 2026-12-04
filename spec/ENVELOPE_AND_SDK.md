@@ -535,7 +535,7 @@ interface Client {
 | 鉴权头与时钟偏 | `X-Sync-TS` / `X-Sync-Nonce` / `X-Sync-Sig`（控制面 `sha256:` vs 数据面 `stream:<Content-Length>`）；先验 HMAC（错返静默空 404）→ 超 `±60s` 返 `409 ERR_CLOCK_SKEW`（不入 nonce 表）→ 8,192 条 / 120s nonce 去重（重复 `401 ERR_REPLAY_DETECTED`） | `CRYPTO_AND_AUTH.md` §7.1–7.3, `PROTOCOL.md` §3 |
 | 单设备吊销与防重放 | 单信箱 `≤16` 条 `token_id` + `SHA256("synctool-v1/deposit-token:" \|\| token)`，`X-Sync-Mailbox-Sig` 精准删单条（`--spool=off` 下 `mailbox` 字段条件可选）；端侧 `seen_msg_ids` 默认 30 天滚动窗口（撞库报 `ERR_MSG_REPLAY_DETECTED`） | `CRYPTO_AND_AUTH.md` §4.3, §5.3 & §7.4, `PROTOCOL.md` §5.4 |
 | 离线暂存与手动关 | `--profile=auto\|nano\|standard\|media` + 显式手动关 `--spool=off`（返回 `403 ERR_SPOOL_DISABLED`）；超限返 `413`/`507 ERR_OFFLINE_QUOTA_EXCEEDED` | `PROTOCOL.md` §4 & §6 |
-| 自签证书与 Pin | 730 天 ECDSA P-256（含 `ServerAuth` EKU + IP/DNS SAN），64 位小写 hex SPKI Pin；剩余 `<30 天` `cert_rotate_recommended=true` 触发预警 | `CRYPTO_AND_AUTH.md` §7.5, `PROTOCOL.md` §5.1 & §7.2 |
+| 自签证书与 Pin | 730 天 ECDSA P-256（含 `ServerAuth` EKU + IP/DNS SAN），64 位小写 hex SPKI Pin；默认 `--tls-auto-renew` 在剩余 `≤30 天` 时同钥自动续签保持 `pin` 不变，`--tls=cert` 自动热重载；剩余 `<30 天` `cert_rotate_recommended=true` | `CRYPTO_AND_AUTH.md` §7.5, `PROTOCOL.md` §5.1 & §7.2 |
 | 统一 URI 与红线 | `synctool://relay?v=1&u=...[&pin=<64hex>]#k=...` 与 `synctool://pair?r=...&m=0\|1\|2&p=direct\|oneshot\|pair...[#[s=...][&k=...]]`（`#s=` 仅 `m=1` 必带）；敏感参数强制置 `#fragment`，严禁全局 Deep Link 与日志落盘 | `CRYPTO_AND_AUTH.md` §4.1 & §7.5, `PROTOCOL.md` §7.4 |
 
 ---
