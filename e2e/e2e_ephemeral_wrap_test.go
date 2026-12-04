@@ -37,6 +37,7 @@ func doSignedRelayGET(
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
 		},
 	}
+	defer rawHTTP.CloseIdleConnections()
 	ts := strconv.FormatInt(time.Now().Unix(), 10)
 	nonce, err := synccrypto.GenerateNonceHex()
 	if err != nil {
