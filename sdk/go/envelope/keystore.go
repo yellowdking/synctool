@@ -702,15 +702,74 @@ func (f *FileKeyStore) MarkSeenMsgID(msgID string, createdAt, seenAt int64) erro
 	defer f.mu.Unlock()
 	id := strings.ToLower(msgID)
 	return f.mutateAndPersistLocked(func(st *fileKeyStoreState) error {
+		prev, existed := st.SeenMsgs[id]
 		st.SeenMsgs[id] = SeenMsgEntry{
 			MsgID:     id,
 			CreatedAt: createdAt,
 			SeenAt:    seenAt,
 		}
+		if existed && st.HasMinSeenAt && prev.SeenAt == st.MinSeenAtCache && seenAt > st.MinSeenAtCache {
+			st.HasMinSeenAt = false
+		} else if len(st.SeenMsgs) == 1 {
+			st.MinSeenAtCache = seenAt
+			st.HasMinSeenAt = true
+		} else if st.HasMinSeenAt && seenAt < st.MinSeenAtCache {
+			st.MinSeenAtCache = seenAt
+		}
 		// Prune entries older than 30 days when count exceeds DefaultSeenMsgMinEntries,
 		// and enforce DefaultSeenMsgMaxEntries hard cap — advancing ReplayWatermarkTS on any eviction.
 		if len(st.SeenMsgs) > DefaultSeenMsgMinEntries {
 			cutoff := time.Now().Unix() - int64(DefaultSeenMsgRetentionDays*86400)
+			overMax := len(st.SeenMsgs) - DefaultSeenMsgMaxEntries
+			if overMax <= 0 {
+				if !st.HasMinSeenAt {
+					first := true
+					for _, e := range st.SeenMsgs {
+						if first || e.SeenAt < st.MinSeenAtCache {
+							st.MinSeenAtCache = e.SeenAt
+							first = false
+						}
+					}
+					st.HasMinSeenAt = !first
+				}
+				if st.HasMinSeenAt && st.MinSeenAtCache >= cutoff {
+					return nil
+				}
+			} else if overMax == 1 && st.HasMinSeenAt && st.MinSeenAtCache >= cutoff {
+				var victim SeenMsgEntry
+				hasVictim := false
+				var secondSeen int64
+				hasSecond := false
+				for _, e := range st.SeenMsgs {
+					if !hasVictim {
+						victim = e
+						hasVictim = true
+						continue
+					}
+					smaller := e.SeenAt < victim.SeenAt ||
+						(e.SeenAt == victim.SeenAt && (e.CreatedAt < victim.CreatedAt || (e.CreatedAt == victim.CreatedAt && e.MsgID < victim.MsgID)))
+					if smaller {
+						if !hasSecond || victim.SeenAt < secondSeen {
+							secondSeen = victim.SeenAt
+							hasSecond = true
+						}
+						victim = e
+					} else if !hasSecond || e.SeenAt < secondSeen {
+						secondSeen = e.SeenAt
+						hasSecond = true
+					}
+				}
+				if hasVictim {
+					if victim.CreatedAt > st.ReplayWatermarkTS {
+						st.ReplayWatermarkTS = victim.CreatedAt
+					}
+					delete(st.SeenMsgs, victim.MsgID)
+				}
+				st.MinSeenAtCache = secondSeen
+				st.HasMinSeenAt = hasSecond
+				return nil
+			}
+
 			entries := make([]SeenMsgEntry, 0, len(st.SeenMsgs))
 			for _, e := range st.SeenMsgs {
 				entries = append(entries, e)
@@ -724,20 +783,23 @@ func (f *FileKeyStore) MarkSeenMsgID(msgID string, createdAt, seenAt int64) erro
 				}
 				return entries[i].MsgID < entries[j].MsgID
 			})
+			st.HasMinSeenAt = false
 			for _, e := range entries {
 				needCapEvict := len(st.SeenMsgs) > DefaultSeenMsgMaxEntries
 				if !needCapEvict && len(st.SeenMsgs) <= DefaultSeenMsgMinEntries {
+					st.MinSeenAtCache = e.SeenAt
+					st.HasMinSeenAt = true
 					break
 				}
 				if !needCapEvict && e.SeenAt >= cutoff {
+					st.MinSeenAtCache = e.SeenAt
+					st.HasMinSeenAt = true
 					break
 				}
-				if needCapEvict || e.SeenAt < cutoff {
-					if e.CreatedAt > st.ReplayWatermarkTS {
-						st.ReplayWatermarkTS = e.CreatedAt
-					}
-					delete(st.SeenMsgs, e.MsgID)
+				if e.CreatedAt > st.ReplayWatermarkTS {
+					st.ReplayWatermarkTS = e.CreatedAt
 				}
+				delete(st.SeenMsgs, e.MsgID)
 			}
 		}
 		return nil
