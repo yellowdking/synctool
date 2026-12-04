@@ -12,6 +12,7 @@ import { ErrorCode, SyncError, canonicalizeRelayOrigin, normalizeSpkiPins } from
 
 export const DEFAULT_SEEN_RETENTION_SEC = 30 * 24 * 3600; // 30 days
 export const DEFAULT_SEEN_MIN_CAPACITY = 4096;
+export const DEFAULT_SEEN_MAX_CAPACITY = 65536;
 
 /**
  * Normalize a RelayProfile record with full Go <-> TS `keystore.json` field compatibility:
@@ -62,6 +63,7 @@ export class MemoryKeyStore {
    *   masterSeed?: Uint8Array,
    *   seenRetentionSec?: number,
    *   seenMinCapacity?: number,
+   *   seenMaxCapacity?: number,
    * }} [options]
    */
   constructor(options = {}) {
@@ -79,7 +81,8 @@ export class MemoryKeyStore {
     /** @type {Map<string, any>} */
     this._manifestCache = new Map();
     this._seenRetentionSec = options.seenRetentionSec ?? DEFAULT_SEEN_RETENTION_SEC;
-    this._seenMinCapacity = options.seenMinCapacity ?? DEFAULT_SEEN_MIN_CAPACITY;
+    this._seenMinCapacity = Math.max(0, options.seenMinCapacity ?? DEFAULT_SEEN_MIN_CAPACITY);
+    this._seenMaxCapacity = Math.max(this._seenMinCapacity, options.seenMaxCapacity ?? DEFAULT_SEEN_MAX_CAPACITY);
     this._replayWatermarkTs = 0;
   }
 
@@ -195,15 +198,17 @@ export class MemoryKeyStore {
   _pruneSeen(nowSec) {
     if (this._seenMsgIds.size <= this._seenMinCapacity) return;
     const cutoff = nowSec - this._seenRetentionSec;
-    const sorted = Array.from(this._seenMsgIds.values()).sort((a, b) => a.seenAt - b.seenAt);
+    const sorted = Array.from(this._seenMsgIds.values()).sort(
+      (a, b) => (a.seenAt - b.seenAt) || (a.createdAt - b.createdAt) || a.msgId.localeCompare(b.msgId),
+    );
     for (const entry of sorted) {
-      if (this._seenMsgIds.size <= this._seenMinCapacity) break;
-      if (entry.seenAt < cutoff) {
-        if (typeof entry.createdAt === 'number' && entry.createdAt > this._replayWatermarkTs) {
-          this._replayWatermarkTs = entry.createdAt;
-        }
-        this._seenMsgIds.delete(entry.msgId);
+      const overMax = this._seenMsgIds.size > this._seenMaxCapacity;
+      if (!overMax && this._seenMsgIds.size <= this._seenMinCapacity) break;
+      if (!overMax && entry.seenAt >= cutoff) break;
+      if (typeof entry.createdAt === 'number' && entry.createdAt > this._replayWatermarkTs) {
+        this._replayWatermarkTs = entry.createdAt;
       }
+      this._seenMsgIds.delete(entry.msgId);
     }
   }
 
