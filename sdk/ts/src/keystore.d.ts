@@ -1,5 +1,6 @@
 export declare const DEFAULT_SEEN_RETENTION_SEC: number;
 export declare const DEFAULT_SEEN_MIN_CAPACITY: number;
+export declare const DEFAULT_SEEN_MAX_CAPACITY: number;
 
 export interface RelayProfile {
   relay_id: string;
@@ -60,6 +61,7 @@ export declare class MemoryKeyStore implements KeyStore {
     masterSeed?: Uint8Array;
     seenRetentionSec?: number;
     seenMinCapacity?: number;
+    seenMaxCapacity?: number;
   });
   loadOrCreateMasterSeed(): Promise<Uint8Array>;
   getRelayProfile(relayIdOrAlias: string): Promise<RelayProfile | null>;
@@ -85,6 +87,7 @@ export declare class NodeFileKeyStore implements KeyStore {
     options?: {
       seenRetentionSec?: number;
       seenMinCapacity?: number;
+      seenMaxCapacity?: number;
     },
   );
   loadOrCreateMasterSeed(): Promise<Uint8Array>;
