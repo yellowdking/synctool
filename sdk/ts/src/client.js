@@ -31,7 +31,9 @@ import {
   createNodeFileBlobSink,
   createNodePinnedAgent,
   isNodeRuntime,
+  linkAbortSignals,
   nodePinnedFetch,
+  readResponseTextWithLimit,
 } from './client_transport.js';
 import { acceptDeviceBindImpl, startDeviceBindImpl } from './client_pair.js';
 import { receiveDirectImpl, receiveOneShotImpl, startOneShotSendImpl } from './client_pipe.js';
@@ -61,7 +63,7 @@ export {
   resolveDeviceCard,
 };
 
-const CLIENT_UA = 'synctool-ts/0.3.0';
+const CLIENT_UA = 'synctool-ts/1.0';
 export const MAX_CLOCK_SKEW_OFFSET_SEC = 365 * 86400; // ±365 days safe bound (ST-P1-6)
 
 function clampClockOffset(offsetSec) {
@@ -93,6 +95,9 @@ function normalizeClientRelayConfig(relayInput) {
     throw new SyncError(ErrorCode.ERR_URI_INVALID, 'bare IP https relay requires SPKI pin');
   }
   const tlsMode = spkiPins.length > 0 ? 'spki_pin' : (relayInput.tlsMode ?? relayInput.tls_mode ?? 'system_ca');
+  if (tlsMode !== 'system_ca' && tlsMode !== 'spki_pin') {
+    throw new SyncError(ErrorCode.ERR_URI_INVALID, `unsupported tlsMode: ${tlsMode}`);
+  }
   if (tlsMode === 'spki_pin' && spkiPins.length === 0) {
     throw new SyncError(ErrorCode.ERR_URI_INVALID, 'tlsMode="spki_pin" requires at least one 64-hex SPKI pin');
   }
@@ -146,6 +151,7 @@ export class SyncClient {
     this._resolvedMailboxIdentity = null;
     this._pinnedAgentPromise = null;
     this._pinnedAgent = null;
+    this._closeController = new AbortController();
     /** @type {Set<AbortController>} */
     this._activeControllers = new Set();
     /** @type {Set<string>} */
@@ -256,6 +262,7 @@ export class SyncClient {
   async close() {
     if (this._closed) return;
     this._closed = true;
+    this._closeController.abort();
 
     for (const ctrl of this._activeControllers) {
       ctrl.abort();
@@ -441,13 +448,22 @@ export class SyncClient {
     }
 
     const url = `${this.relay.origin}${pathAndRawQuery}`;
-    const res = await this._rawTransport(url, {
-      method,
-      headers,
-      body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : undefined,
-      redirect: 'error',
-      signal: opts.signal,
-    });
+    const { signal: linkedSignal, cleanup: cleanupLinkedSignal } = linkAbortSignals(
+      opts.signal,
+      this._closeController.signal,
+    );
+    let res;
+    try {
+      res = await this._rawTransport(url, {
+        method,
+        headers,
+        body: bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : undefined,
+        redirect: 'error',
+        signal: linkedSignal,
+      });
+    } finally {
+      cleanupLinkedSignal();
+    }
 
     if (res.status >= 200 && res.status < 300) {
       return res;
@@ -461,8 +477,8 @@ export class SyncClient {
       });
     }
 
-    // Parse error response
-    const rawText = await res.text().catch(() => '');
+    // Parse error response (bounded at 4 MiB)
+    const rawText = await readResponseTextWithLimit(res, 4 * 1024 * 1024).catch(() => '');
     if (res.status === 404 && rawText.trim() === '') {
       throw new SyncError(ErrorCode.ERR_AUTH_FAILED, 'relay returned silent 404 (invalid access key, signature, or IP banned)', {
         httpStatus: 404,
