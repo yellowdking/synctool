@@ -137,21 +137,21 @@ public struct StreamCipher: Sendable {
         _ plaintext: Data, encKey32: Data, noncePrefix7: Data, msgIdRaw16: Data, partId: Int, startBlockIdx: UInt32 = 0
     ) throws -> Data {
         let sc = try StreamCipher(encKey32: encKey32, noncePrefix7: noncePrefix7, msgIdRaw16: msgIdRaw16, partId: partId)
-        let pt = Data(plaintext)
-        if pt.isEmpty {
+        if plaintext.isEmpty {
             return try sc.sealBlockAt(blockIdx: startBlockIdx, isFinal: true, plaintext: Data())
         }
-        var out = Data(capacity: Int(encryptedPartSize(plaintextLen: Int64(pt.count))))
+        let base = plaintext.startIndex
+        var out = Data(capacity: Int(encryptedPartSize(plaintextLen: Int64(plaintext.count))))
         var off = 0
         var blk = startBlockIdx
-        while off < pt.count {
-            let rem = pt.count - off
+        while off < plaintext.count {
+            let rem = plaintext.count - off
             let isFinal = rem <= chunkPlaintextMax
             let take = isFinal ? rem : chunkPlaintextMax
             if !isFinal && blk == UInt32.max {
                 throw SyncError(code: .errManifestInvalid, message: "STREAM exceeds 2^32 block limit")
             }
-            let slice = Data(pt[off..<(off + take)])
+            let slice = Data(plaintext[(base + off)..<(base + off + take)])
             out.append(try sc.sealBlockAt(blockIdx: blk, isFinal: isFinal, plaintext: slice))
             off += take
             if !isFinal { blk &+= 1 }
@@ -163,21 +163,21 @@ public struct StreamCipher: Sendable {
         _ ciphertext: Data, encKey32: Data, noncePrefix7: Data, msgIdRaw16: Data, partId: Int, startBlockIdx: UInt32 = 0
     ) throws -> Data {
         let sc = try StreamCipher(encKey32: encKey32, noncePrefix7: noncePrefix7, msgIdRaw16: msgIdRaw16, partId: partId)
-        let ct = Data(ciphertext)
-        guard !ct.isEmpty else {
+        guard !ciphertext.isEmpty else {
             throw SyncError(code: .errStreamTruncated, message: "empty STREAM ciphertext")
         }
+        let base = ciphertext.startIndex
         var out = Data()
         var off = 0
         var blk = startBlockIdx
-        while off < ct.count {
-            let rem = ct.count - off
+        while off < ciphertext.count {
+            let rem = ciphertext.count - off
             let isFinal = rem <= chunkCiphertextMax
             let take = isFinal ? rem : chunkCiphertextMax
             if !isFinal && blk == UInt32.max {
                 throw SyncError(code: .errManifestInvalid, message: "STREAM exceeds 2^32 block limit")
             }
-            let slice = Data(ct[off..<(off + take)])
+            let slice = Data(ciphertext[(base + off)..<(base + off + take)])
             out.append(try sc.openBlockAt(blockIdx: blk, isFinal: isFinal, ciphertextAndTag: slice))
             off += take
             if !isFinal { blk &+= 1 }
@@ -195,37 +195,37 @@ public struct StreamCipher: Sendable {
         alreadySawFinal: Bool,
         onPlaintext: (Data) throws -> Void
     ) throws -> (blocksDone: UInt32, sawFinal: Bool) {
-        let raw = Data(chunkBytes)
-        guard !raw.isEmpty else {
+        guard !chunkBytes.isEmpty else {
             throw SyncError(code: .errStreamTruncated, message: "empty transport chunk")
         }
         guard !alreadySawFinal else {
             throw SyncError(code: .errStreamTruncated, message: "unexpected ciphertext after final STREAM block")
         }
+        let base = chunkBytes.startIndex
         var off = 0
         var blk = startBlockIdx
         var blocksDone: UInt32 = 0
         var sawFinal = false
 
-        while off < raw.count {
+        while off < chunkBytes.count {
             if sawFinal {
                 throw SyncError(code: .errStreamTruncated, message: "trailing bytes after final STREAM block")
             }
             if totalBlocks > 0 && blk >= totalBlocks {
                 throw SyncError(code: .errManifestInvalid, message: "STREAM block count exceeded signed manifest size")
             }
-            let rem = raw.count - off
+            let rem = chunkBytes.count - off
             let take = min(chunkCiphertextMax, rem)
-            if blk == UInt32.max && off + take < raw.count {
+            if blk == UInt32.max && off + take < chunkBytes.count {
                 throw SyncError(code: .errManifestInvalid, message: "STREAM block index overflow")
             }
             let isFinal: Bool
             if totalBlocks > 0 {
                 isFinal = (blk == totalBlocks - 1)
             } else {
-                isFinal = isLastTransportChunk && (off + take == raw.count)
+                isFinal = isLastTransportChunk && (off + take == chunkBytes.count)
             }
-            let ctSlice = Data(raw[off..<(off + take)])
+            let ctSlice = Data(chunkBytes[(base + off)..<(base + off + take)])
             let pt = try cipher.openBlockAt(blockIdx: blk, isFinal: isFinal, ciphertextAndTag: ctSlice)
             if !pt.isEmpty { try onPlaintext(pt) }
             if isFinal { sawFinal = true }
@@ -338,21 +338,21 @@ public final class RollingBlockDecryptor {
     }
 
     public func feed(_ slice: Data) throws {
-        let bytes = Data(slice)
+        let base = slice.startIndex
         var srcOff = 0
-        while srcOff < bytes.count {
+        while srcOff < slice.count {
             if sawFinal {
                 throw SyncError(code: .errStreamTruncated, message: "trailing bytes after final STREAM block")
             }
             if totalBlocks > 0 && blkIdx >= totalBlocks {
                 throw SyncError(code: .errManifestInvalid, message: "STREAM block count exceeded signed manifest size")
             }
-            let copyN = min(StreamCipher.chunkCiphertextMax - blockAccum.count, bytes.count - srcOff)
+            let copyN = min(StreamCipher.chunkCiphertextMax - blockAccum.count, slice.count - srcOff)
             if copyN == 0 {
                 // blockAccum is full (65,552B) on totalBlocks - 1, yet additional bytes arrived
                 throw SyncError(code: .errStreamTruncated, message: "trailing bytes beyond declared final STREAM block")
             }
-            blockAccum.append(bytes[srcOff..<(srcOff + copyN)])
+            blockAccum.append(slice[(base + srcOff)..<(base + srcOff + copyN)])
             srcOff += copyN
 
             if blockAccum.count == StreamCipher.chunkCiphertextMax && blkIdx + 1 < totalBlocks {
