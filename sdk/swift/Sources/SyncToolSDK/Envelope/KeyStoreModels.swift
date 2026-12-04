@@ -127,6 +127,12 @@ internal struct PersistedKeyStoreState: Codable {
     var seenMsgs: [String: SeenMsgEntry] = [:]
     var sealedManifestCache: [String: String] = [:]
     var sealedCheckpoints: [String: String] = [:]
+    var minSeenAtCache: Int64? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case version, masterSeedB64u, localLabel, replayWatermarkTs, pendingTokenDeletes
+        case relays, devices, seenMsgs, sealedManifestCache, sealedCheckpoints
+    }
 
     func relay(_ idOrAlias: String) -> RelayProfile? {
         relays[idOrAlias] ?? relays.values.first { !$0.alias.isEmpty && $0.alias.caseInsensitiveCompare(idOrAlias) == .orderedSame }
@@ -156,25 +162,72 @@ internal struct PersistedKeyStoreState: Codable {
     }
     mutating func markSeen(_ msgId: String, createdAt: Int64, seenAt: Int64) {
         let id = msgId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prev = seenMsgs[id]
         seenMsgs[id] = SeenMsgEntry(msgId: id, createdAt: createdAt, seenAt: seenAt)
-        if seenMsgs.count > defaultSeenMsgMinEntries {
-            let cutoff = Int64(Date().timeIntervalSince1970) - defaultSeenMsgRetentionDays * 86_400
-            let sorted = seenMsgs.values.sorted {
-                if $0.seenAt != $1.seenAt { return $0.seenAt < $1.seenAt }
-                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
-                return $0.msgId < $1.msgId
+        if let p = prev, let curMin = minSeenAtCache, p.seenAt == curMin, seenAt > curMin {
+            minSeenAtCache = nil
+        } else if seenMsgs.count == 1 {
+            minSeenAtCache = seenAt
+        } else if let curMin = minSeenAtCache, seenAt < curMin {
+            minSeenAtCache = seenAt
+        }
+        guard seenMsgs.count > defaultSeenMsgMinEntries else { return }
+
+        let cutoff = Int64(Date().timeIntervalSince1970) - defaultSeenMsgRetentionDays * 86_400
+        let overMax = seenMsgs.count - defaultSeenMsgMaxEntries
+        if overMax <= 0 {
+            if minSeenAtCache == nil {
+                var m: Int64? = nil
+                for e in seenMsgs.values { if m == nil || e.seenAt < m! { m = e.seenAt } }
+                minSeenAtCache = m
             }
-            for entry in sorted {
-                let needCapEvict = seenMsgs.count > defaultSeenMsgMaxEntries
-                if !needCapEvict && seenMsgs.count <= defaultSeenMsgMinEntries { break }
-                if needCapEvict || entry.seenAt < cutoff {
-                    seenMsgs.removeValue(forKey: entry.msgId)
-                    if entry.createdAt > replayWatermarkTs { replayWatermarkTs = entry.createdAt }
+            if let m = minSeenAtCache, m >= cutoff { return }
+        } else if overMax == 1, let m = minSeenAtCache, m >= cutoff {
+            var victim: SeenMsgEntry? = nil
+            var secondSeenAt: Int64? = nil
+            for e in seenMsgs.values {
+                if let v = victim {
+                    let isSmaller = (e.seenAt != v.seenAt) ? (e.seenAt < v.seenAt)
+                        : ((e.createdAt != v.createdAt) ? (e.createdAt < v.createdAt) : (e.msgId < v.msgId))
+                    if isSmaller {
+                        if secondSeenAt == nil || v.seenAt < secondSeenAt! { secondSeenAt = v.seenAt }
+                        victim = e
+                    } else if secondSeenAt == nil || e.seenAt < secondSeenAt! {
+                        secondSeenAt = e.seenAt
+                    }
                 } else {
-                    break
+                    victim = e
                 }
             }
+            if let v = victim {
+                seenMsgs.removeValue(forKey: v.msgId)
+                if v.createdAt > replayWatermarkTs { replayWatermarkTs = v.createdAt }
+            }
+            minSeenAtCache = secondSeenAt
+            return
         }
+
+        let sorted = seenMsgs.values.sorted {
+            if $0.seenAt != $1.seenAt { return $0.seenAt < $1.seenAt }
+            if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+            return $0.msgId < $1.msgId
+        }
+        var nextMin: Int64? = nil
+        for entry in sorted {
+            let needCapEvict = seenMsgs.count > defaultSeenMsgMaxEntries
+            if !needCapEvict && seenMsgs.count <= defaultSeenMsgMinEntries {
+                nextMin = entry.seenAt
+                break
+            }
+            if needCapEvict || entry.seenAt < cutoff {
+                seenMsgs.removeValue(forKey: entry.msgId)
+                if entry.createdAt > replayWatermarkTs { replayWatermarkTs = entry.createdAt }
+            } else {
+                nextMin = entry.seenAt
+                break
+            }
+        }
+        minSeenAtCache = nextMin
     }
     mutating func openManifest(_ itemId: String, mk: Data) -> CachedManifestEntry? {
         guard let sealed = sealedManifestCache[itemId] else { return nil }
