@@ -1,4 +1,4 @@
-// Internal room signaling, Flow 1A/1B handshake engine (with mandatory Responder onSASConfirm) & bidirectional DeviceBind flows.
+// Internal Flow 1A/1B handshake engine (with mandatory Responder onSASConfirm) & bidirectional DeviceBind flows.
 // Part of synctool v1 zero-dependency cross-platform client.
 
 import { formatRoomId, generateRoomId, normalizeRoomId } from './crockford.js';
@@ -29,213 +29,26 @@ import {
   SyncError,
   canonicalizeRelayOrigin,
   formatPairURI,
-  isAuthError,
-  isSecurityAlert,
-  isVersionMismatch,
   parsePairURI,
 } from './envelope.js';
+import { DEFAULT_HANDSHAKE_TIMEOUT_MS, createTimeoutSignal } from './client_transport.js';
 import {
-  DEFAULT_HANDSHAKE_TIMEOUT_MS,
-  DEFAULT_SSE_IDLE_TIMEOUT_MS,
-  computeRetryBackoffMs,
-  iterateSSE,
-  sleepWithSignal,
-} from './client_transport.js';
+  burnOrCloseRoomOnError,
+  closeRoom,
+  decodeHandshakeFieldB64,
+  parseHandshakeJsonB64,
+  postRoomMessage,
+  waitRoomMessage,
+} from './client_room.js';
 
-// ============================================================================
-// Room Signaling & SSE / Long-Poll Helpers
-// ============================================================================
+export { burnOrCloseRoomOnError, closeRoom, postRoomMessage, waitRoomMessage };
 
-export async function closeRoom(client, roomId, roomToken, reason) {
-  if (!roomId || !roomToken) return;
-  try {
-    await client._signedRequest({
-      method: 'POST',
-      path: `/v1/rooms/${roomId}/close`,
-      roomToken,
-      jsonBody: { reason },
-      signal: AbortSignal.timeout(5_000),
-    });
-  } catch {
-    // Best-effort cleanup on abort/burn
-  }
-}
-
-export async function burnOrCloseRoomOnError(client, roomId, roomToken, err, signal) {
-  if (!roomId || !roomToken) return;
-  if (signal?.aborted || (err instanceof SyncError && err.code === ErrorCode.ERR_CANCELLED)) {
-    await closeRoom(client, roomId, roomToken, 'cancelled');
-    return;
-  }
-  if (
-    err instanceof SyncError &&
-    (err.code === ErrorCode.ERR_ROOM_BURNED ||
-      err.code === ErrorCode.ERR_HANDSHAKE_TIMEOUT ||
-      err.code === ErrorCode.ERR_NOT_FOUND)
-  ) {
-    return;
-  }
-  await closeRoom(client, roomId, roomToken, 'verify_failed');
-}
-
-export async function postRoomMessage(client, roomId, roomToken, kind, payloadObjOrBytes, signal) {
-  const raw = payloadObjOrBytes instanceof Uint8Array
-    ? payloadObjOrBytes
-    : utf8Encode(JSON.stringify(payloadObjOrBytes));
-  const res = await client._signedRequest({
-    method: 'POST',
-    path: `/v1/rooms/${roomId}/messages`,
-    roomToken,
-    jsonBody: { kind, msg_b64: bytesToB64u(raw) },
-    signal,
-  });
-  return res.json();
-}
-
-function parseHandshakeJsonB64(msgB64, label) {
-  try {
-    return JSON.parse(utf8Decode(b64uToBytes(msgB64)));
-  } catch (err) {
-    throw new SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, `malformed ${label} handshake message`, { cause: err });
-  }
-}
-
-function decodeHandshakeFieldB64(str, expectedLen, label) {
-  if (typeof str !== 'string') {
-    throw new SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, `missing ${label} in handshake message`);
-  }
-  let raw;
-  try {
-    raw = b64uToBytes(str);
-  } catch (err) {
-    throw new SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, `invalid base64url ${label} in handshake message`, { cause: err });
-  }
-  if (raw.length !== expectedLen) {
-    zeroBytes(raw);
-    throw new SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, `${label} must be ${expectedLen} bytes, got ${raw.length}`);
-  }
-  return raw;
-}
-
-/**
- * Wait for the next room message matching predicate via SSE (with 60s idle read timeout, 90s reconnect,
- * immediate security/auth error rethrow, and jittered 250ms..5s backoff poll fallback).
- */
-export async function waitRoomMessage(
-  client,
-  roomId,
-  roomToken,
-  sinceSeq,
-  predicate,
-  { timeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS, preferPoll = false, signal } = {},
-) {
-  const deadline = Date.now() + timeoutMs;
-  let cursor = sinceSeq;
-  let usePoll = preferPoll;
-  let retryAttempt = 0;
-
-  while (Date.now() < deadline) {
-    if (signal?.aborted) throw new SyncError(ErrorCode.ERR_CANCELLED, 'operation cancelled');
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 0) break;
-    const remainingSec = Math.max(1, Math.min(20, Math.ceil(remainingMs / 1000)));
-    const mode = usePoll ? 'poll' : 'sse';
-    const query = usePoll
-      ? `/v1/rooms/${roomId}/events?since=${cursor}&mode=poll&wait_sec=${remainingSec}`
-      : `/v1/rooms/${roomId}/events?since=${cursor}&mode=sse`;
-
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), Math.max(250, remainingMs));
-    const onOuterAbort = () => ctrl.abort();
-    signal?.addEventListener('abort', onOuterAbort, { once: true });
-
-    const reqStartMs = Date.now();
-    try {
-      const res = await client._signedRequest({ method: 'GET', path: query, roomToken, signal: ctrl.signal });
-      if (mode === 'poll') {
-        const data = await res.json();
-        retryAttempt = 0;
-        if (data.state === 'burned') {
-          throw new SyncError(ErrorCode.ERR_ROOM_BURNED, `room burned: ${data.reason || 'verify_failed'}`);
-        }
-        for (const msg of data.messages || []) {
-          cursor = Math.max(cursor, msg.seq);
-          if (predicate(msg)) return { msg, seq: cursor };
-        }
-        if (data.state === 'closed') {
-          throw new SyncError(ErrorCode.ERR_HANDSHAKE_TIMEOUT, `room closed before expected message: ${data.reason || ''}`);
-        }
-      } else {
-        let cleanlyRotated = false;
-        for await (const ev of iterateSSE(res.body, ctrl.signal, { idleTimeoutMs: DEFAULT_SSE_IDLE_TIMEOUT_MS })) {
-          retryAttempt = 0;
-          if (ev.event === 'burned') {
-            throw new SyncError(ErrorCode.ERR_ROOM_BURNED, `room burned: ${ev.data}`);
-          }
-          if (ev.event === 'closed') {
-            throw new SyncError(ErrorCode.ERR_HANDSHAKE_TIMEOUT, `room closed: ${ev.data}`);
-          }
-          if (ev.event === 'reconnect') {
-            cleanlyRotated = true;
-            try {
-              const parsed = JSON.parse(ev.data);
-              if (typeof parsed.since === 'number') cursor = Math.max(cursor, parsed.since);
-            } catch { /* ignore */ }
-            break;
-          }
-          if (ev.event === 'message' && ev.data) {
-            const msg = JSON.parse(ev.data);
-            if (typeof msg.seq === 'number') cursor = Math.max(cursor, msg.seq);
-            if (predicate(msg)) {
-              ctrl.abort();
-              return { msg, seq: cursor };
-            }
-          }
-        }
-        // Prevent 0ms spin if SSE returned immediate EOF without a `reconnect` event.
-        if (!cleanlyRotated && Date.now() - reqStartMs < 500 && Date.now() < deadline) {
-          const left = deadline - Date.now();
-          if (left > 0) {
-            await sleepWithSignal(computeRetryBackoffMs(retryAttempt++, null, left), signal);
-          }
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) throw new SyncError(ErrorCode.ERR_CANCELLED, 'operation cancelled', { cause: err });
-      if (
-        isAuthError(err) ||
-        isSecurityAlert(err) ||
-        isVersionMismatch(err) ||
-        (err instanceof SyncError &&
-          (err.code === ErrorCode.ERR_NOT_FOUND ||
-            err.code === ErrorCode.ERR_HANDSHAKE_TIMEOUT ||
-            err.code === ErrorCode.ERR_ROOM_BUSY ||
-            err.code === ErrorCode.ERR_INVALID_STATE))
-      ) {
-        throw err;
-      }
-      if (Date.now() >= deadline) {
-        throw new SyncError(ErrorCode.ERR_HANDSHAKE_TIMEOUT, 'timed out waiting for peer handshake message', {
-          retryable: true,
-          cause: err,
-        });
-      }
-      const switchedFromSSE = !usePoll;
-      usePoll = true;
-      const left = deadline - Date.now();
-      if (left <= 0) break;
-      // If SSE failed immediately on proxy rejection, switch to poll on first attempt with minimal delay;
-      // otherwise apply full 250ms..5s exponential backoff with jitter.
-      if (!switchedFromSSE || retryAttempt > 0) {
-        await sleepWithSignal(computeRetryBackoffMs(retryAttempt, err, left), signal);
-      }
-      retryAttempt++;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onOuterAbort);
-    }
-  }
-  throw new SyncError(ErrorCode.ERR_HANDSHAKE_TIMEOUT, 'handshake wait timed out', { retryable: true });
+function zeroHandshakeSecrets(hs) {
+  if (!hs) return;
+  zeroBytes(hs.sessionKey);
+  zeroBytes(hs.prk);
+  zeroBytes(hs.confirmKeyA);
+  zeroBytes(hs.confirmKeyB);
 }
 
 // ============================================================================
@@ -265,6 +78,7 @@ export async function runFlow1Initiator(
   const oobSecret = mode === 1 ? randomBytes(16) : null;
   let roomToken = null;
   let shared = null;
+  let hs = null;
 
   try {
     const commitA = mode === 2 ? await computeCommitA({ purpose, roomId, eA: ephA.publicKey, nA }) : null;
@@ -306,7 +120,6 @@ export async function runFlow1Initiator(
       });
     }
 
-    // Wait for M2 from receiver
     const { msg: m2Msg, seq: s2 } = await waitRoomMessage(
       client,
       roomId,
@@ -334,11 +147,10 @@ export async function runFlow1Initiator(
     shared = await x25519SharedSecret(ephA.privateKey, eB);
 
     if (mode === 1) {
-      const hs = await computeQrOobHandshake({ purpose, roomId, shared, oobSecret, eA: ephA.publicKey, nA, eB, nB });
+      hs = await computeQrOobHandshake({ purpose, roomId, shared, oobSecret, eA: ephA.publicKey, nA, eB, nB });
       const peerMacB = decodeHandshakeFieldB64(m2.mac_b, 32, 'mac_b');
       if (!constantTimeEqual(peerMacB, hs.macB)) {
-        zeroBytes(hs.sessionKey);
-        zeroBytes(hs.prk);
+        zeroHandshakeSecrets(hs);
         await closeRoom(client, roomId, roomToken, 'verify_failed');
         roomToken = null;
         throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, 'QR OOB key confirmation MAC_B mismatch');
@@ -354,11 +166,13 @@ export async function runFlow1Initiator(
       seq = m3Res.seq;
       const finalToken = roomToken;
       roomToken = null;
+      zeroBytes(hs.confirmKeyA);
+      zeroBytes(hs.confirmKeyB);
       return { roomId, pipeId: room.pipe_id, roomToken: finalToken, seq, hs, mode };
     }
 
     // mode === 2 (Commit-Reveal X25519 + input-style 6-digit SAS)
-    const hs = await computeCommitSasHandshake({ purpose, roomId, shared, commitA, eA: ephA.publicKey, nA, eB, nB });
+    hs = await computeCommitSasHandshake({ purpose, roomId, shared, commitA, eA: ephA.publicKey, nA, eB, nB });
     const m3Res = await postRoomMessage(
       client,
       roomId,
@@ -375,7 +189,6 @@ export async function runFlow1Initiator(
     );
     seq = m3Res.seq;
 
-    // Wait for M4 (mac_b)
     const { msg: m4Msg, seq: s4 } = await waitRoomMessage(
       client,
       roomId,
@@ -387,25 +200,21 @@ export async function runFlow1Initiator(
     seq = s4;
     const m4 = parseHandshakeJsonB64(m4Msg.msg_b64, 'M4');
     if (m4.proto_v !== PROTO_VERSION || m4.mode !== 2 || typeof m4.mac_b !== 'string') {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, roomId, roomToken, 'verify_failed');
       roomToken = null;
       throw new SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, 'invalid M4 handshake frame');
     }
     const peerMacB = decodeHandshakeFieldB64(m4.mac_b, 32, 'mac_b');
     if (!constantTimeEqual(peerMacB, hs.macB)) {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, roomId, roomToken, 'verify_failed');
       roomToken = null;
       throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, 'Commit-SAS key confirmation MAC_B mismatch');
     }
 
-    // Mandatory user input of Bob's 6-digit SAS (up to 2 typo retries per spec/CRYPTO_AND_AUTH.md §4.2)
     if (typeof onSASInput !== 'function') {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, roomId, roomToken, 'verify_failed');
       roomToken = null;
       throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, 'mode=2 requires onSASInput callback to verify 6-digit SAS');
@@ -414,7 +223,7 @@ export async function runFlow1Initiator(
     let verified = false;
     for (let tries = 0; tries < 3; tries++) {
       const entered = await onSASInput({ attempt: tries + 1, maxAttempts: 3 });
-      if (entered == null) break; // user rejected
+      if (entered == null) break;
       const cleaned = String(entered).replace(/[\s-]+/g, '');
       if (cleaned.length === 6 && constantTimeEqual(utf8Encode(cleaned), expectedSasBytes)) {
         verified = true;
@@ -422,8 +231,7 @@ export async function runFlow1Initiator(
       }
     }
     if (!verified) {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, roomId, roomToken, 'verify_failed');
       roomToken = null;
       throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, '6-digit SAS verification failed; room burned');
@@ -431,8 +239,11 @@ export async function runFlow1Initiator(
 
     const finalToken = roomToken;
     roomToken = null;
+    zeroBytes(hs.confirmKeyA);
+    zeroBytes(hs.confirmKeyB);
     return { roomId, pipeId: room.pipe_id, roomToken: finalToken, seq, hs, mode };
   } catch (err) {
+    zeroHandshakeSecrets(hs);
     if (roomToken) {
       await burnOrCloseRoomOnError(client, roomId, roomToken, err, signal);
     }
@@ -469,7 +280,6 @@ export async function runFlow1Responder(
     throw new SyncError(ErrorCode.ERR_BAD_REQUEST, `expected purpose=${expectedPurpose}, got ${parsed.purpose}`);
   }
 
-  // Join without msg_b64 first to read and lock M1 (PROTOCOL.md §5.2)
   let joined = preJoined;
   if (!joined) {
     const joinRes = await client._signedRequest({
@@ -487,6 +297,7 @@ export async function runFlow1Responder(
   const nB = randomBytes(32);
   let shared = null;
   let oobBytes = null;
+  let hs = null;
 
   try {
     let m1Msg = (joined.messages || []).find((m) => m.from === 'sender' && m.kind === 'handshake');
@@ -528,7 +339,7 @@ export async function runFlow1Responder(
       const nA = decodeHandshakeFieldB64(m1.n_a, 32, 'n_a');
       oobBytes = decodeHandshakeFieldB64(parsed.oobSecret, 16, 'oob_secret');
       shared = await x25519SharedSecret(ephB.privateKey, eA);
-      const hs = await computeQrOobHandshake({
+      hs = await computeQrOobHandshake({
         purpose,
         roomId: parsed.roomId,
         shared,
@@ -565,26 +376,25 @@ export async function runFlow1Responder(
       seq = s3;
       const m3 = parseHandshakeJsonB64(m3Msg.msg_b64, 'M3');
       if (m3.proto_v !== PROTO_VERSION || m3.mode !== 1 || typeof m3.mac_a !== 'string') {
-        zeroBytes(hs.sessionKey);
-        zeroBytes(hs.prk);
+        zeroHandshakeSecrets(hs);
         await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
         roomToken = null;
         throw new SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, 'invalid M3 handshake frame');
       }
       const peerMacA = decodeHandshakeFieldB64(m3.mac_a, 32, 'mac_a');
       if (!constantTimeEqual(peerMacA, hs.macA)) {
-        zeroBytes(hs.sessionKey);
-        zeroBytes(hs.prk);
+        zeroHandshakeSecrets(hs);
         await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
         roomToken = null;
         throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, 'QR OOB key confirmation MAC_A mismatch');
       }
       const finalToken = roomToken;
       roomToken = null;
+      zeroBytes(hs.confirmKeyA);
+      zeroBytes(hs.confirmKeyB);
       return { roomId: parsed.roomId, pipeId: joined.pipe_id, roomToken: finalToken, seq, hs, mode, purpose };
     }
 
-    // mode === 2 (Commit-Reveal X25519 + Mandatory Responder onSASConfirm — ST-P0-1)
     if (typeof onSASConfirm !== 'function') {
       await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
       roomToken = null;
@@ -600,12 +410,7 @@ export async function runFlow1Responder(
       parsed.roomId,
       roomToken,
       'handshake',
-      {
-        proto_v: PROTO_VERSION,
-        mode: 2,
-        e_b: bytesToB64u(ephB.publicKey),
-        n_b: bytesToB64u(nB),
-      },
+      { proto_v: PROTO_VERSION, mode: 2, e_b: bytesToB64u(ephB.publicKey), n_b: bytesToB64u(nB) },
       signal,
     );
     seq = m2Res.seq;
@@ -629,7 +434,6 @@ export async function runFlow1Responder(
     const nA = decodeHandshakeFieldB64(m3.n_a, 32, 'n_a');
     const peerMacA = decodeHandshakeFieldB64(m3.mac_a, 32, 'mac_a');
 
-    // Step 1: verify commitment BEFORE deriving SAS!
     const recomputedCommit = await computeCommitA({ purpose, roomId: parsed.roomId, eA, nA });
     if (!constantTimeEqual(recomputedCommit, commitA)) {
       await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
@@ -638,7 +442,7 @@ export async function runFlow1Responder(
     }
 
     shared = await x25519SharedSecret(ephB.privateKey, eA);
-    const hs = await computeCommitSasHandshake({
+    hs = await computeCommitSasHandshake({
       purpose,
       roomId: parsed.roomId,
       shared,
@@ -649,8 +453,7 @@ export async function runFlow1Responder(
       nB,
     });
     if (!constantTimeEqual(peerMacA, hs.macA)) {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
       roomToken = null;
       throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, 'Commit-SAS key confirmation MAC_A mismatch');
@@ -661,11 +464,7 @@ export async function runFlow1Responder(
       parsed.roomId,
       roomToken,
       'handshake',
-      {
-        proto_v: PROTO_VERSION,
-        mode: 2,
-        mac_b: bytesToB64u(hs.macB),
-      },
+      { proto_v: PROTO_VERSION, mode: 2, mac_b: bytesToB64u(hs.macB) },
       signal,
     );
     seq = m4Res.seq;
@@ -680,8 +479,7 @@ export async function runFlow1Responder(
     try {
       confirmed = (await onSASConfirm(sasInfo)) === true;
     } catch (confirmErr) {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
       roomToken = null;
       if (confirmErr instanceof SyncError) throw confirmErr;
@@ -690,8 +488,7 @@ export async function runFlow1Responder(
       });
     }
     if (!confirmed) {
-      zeroBytes(hs.sessionKey);
-      zeroBytes(hs.prk);
+      zeroHandshakeSecrets(hs);
       await closeRoom(client, parsed.roomId, roomToken, 'verify_failed');
       roomToken = null;
       throw new SyncError(ErrorCode.ERR_SAS_MISMATCH, 'responder rejected 6-digit SAS verification; room burned');
@@ -699,8 +496,11 @@ export async function runFlow1Responder(
 
     const finalToken = roomToken;
     roomToken = null;
+    zeroBytes(hs.confirmKeyA);
+    zeroBytes(hs.confirmKeyB);
     return { roomId: parsed.roomId, pipeId: joined.pipe_id, roomToken: finalToken, seq, hs, mode, purpose };
   } catch (err) {
+    zeroHandshakeSecrets(hs);
     if (roomToken) {
       await burnOrCloseRoomOnError(client, parsed.roomId, roomToken, err, signal);
     }
@@ -719,6 +519,7 @@ export async function runFlow1Responder(
 
 async function bestEffortDeleteDepositToken(client, tokenId) {
   if (!tokenId) return true;
+  const { signal: timeoutSig, cleanup } = createTimeoutSignal(5_000);
   try {
     const mb = await client.getMailboxIdentity();
     await client._signedRequest({
@@ -726,7 +527,7 @@ async function bestEffortDeleteDepositToken(client, tokenId) {
       path: `/v1/mailboxes/${mb.mailboxId}/deposit-tokens/${tokenId}`,
       signMailbox: true,
       mailboxId: mb.mailboxId,
-      signal: AbortSignal.timeout(5_000),
+      signal: timeoutSig,
     });
     return true;
   } catch (err) {
@@ -734,12 +535,14 @@ async function bestEffortDeleteDepositToken(client, tokenId) {
       return true;
     }
     return false;
+  } finally {
+    cleanup();
   }
 }
 
 async function buildSelfBindPayload(client, caps, label, platform, signal) {
   const id = await client.getIdentity();
-  const issuedAt = client._localNowSec(); // ST-P1-6: strictly local clock, never tainted by clockOffsetSec!
+  const issuedAt = client._localNowSec();
   const cardSig = await signDeviceCard(id.signSeed, id.signPk, id.kemPk, issuedAt);
   const deviceCard = {
     device_id: id.deviceId,
@@ -779,7 +582,6 @@ async function buildSelfBindPayload(client, caps, label, platform, signal) {
         };
       }
     } catch (err) {
-      // ST-P1-8: gracefully treat 403 ERR_SPOOL_DISABLED as non-fatal (--spool=off relay)
       if (!(err instanceof SyncError && err.code === ErrorCode.ERR_SPOOL_DISABLED)) {
         throw err;
       }
@@ -811,7 +613,7 @@ async function storePeerBindPayload(client, peerPayload, inboundTokenId, inbound
   const peerRelayOrigin = mb?.relay_origin ? canonicalizeRelayOrigin(mb.relay_origin).origin : client.relay.origin;
   const peerRelayId = await deriveRelayId(peerRelayOrigin);
 
-  let staleTokenIds = Array.isArray(prevCard?.stale_inbound_token_ids)
+  const staleTokenIds = Array.isArray(prevCard?.stale_inbound_token_ids)
     ? [...prevCard.stale_inbound_token_ids]
     : [];
   if (oldTokenId) {
@@ -844,11 +646,7 @@ async function storePeerBindPayload(client, peerPayload, inboundTokenId, inbound
 }
 
 function encodePairBindMessage(ctBytes) {
-  return {
-    proto_v: PROTO_VERSION,
-    op: 'pair_bind',
-    ct: bytesToB64u(ctBytes),
-  };
+  return { proto_v: PROTO_VERSION, op: 'pair_bind', ct: bytesToB64u(ctBytes) };
 }
 
 function extractPairBindCiphertext(msgB64) {
@@ -915,8 +713,7 @@ export async function startDeviceBindImpl(client, opts = {}) {
     await burnOrCloseRoomOnError(client, roomId, roomToken, err, opts.signal);
     throw err;
   } finally {
-    zeroBytes(hs.sessionKey);
-    zeroBytes(hs.prk);
+    zeroHandshakeSecrets(hs);
   }
 }
 
@@ -943,7 +740,6 @@ export async function acceptDeviceBindImpl(client, pairInput, opts = {}) {
     );
     const peerCt = extractPairBindCiphertext(peerMsg.msg_b64);
     const peerPayload = await openPairBindPayload(hs.sessionKey, hs.prk, hs.th, 'a', peerCt);
-    // Verify peer DeviceCard signature BEFORE issuing any relay deposit_token!
     if (!peerPayload?.device_card || !(await verifyDeviceCard(peerPayload.device_card))) {
       throw new SyncError(ErrorCode.ERR_CRYPTO_SIGNATURE_INVALID, 'peer DeviceCard signature verification failed');
     }
@@ -959,7 +755,6 @@ export async function acceptDeviceBindImpl(client, pairInput, opts = {}) {
     saved = true;
     const ctB = await sealPairBindPayload(hs.sessionKey, hs.prk, hs.th, 'b', payload);
     await postRoomMessage(client, roomId, roomToken, 'handshake', encodePairBindMessage(ctB), opts.signal);
-    // Do NOT close room here: initiator closes room after reading & verifying ctB (prevents wipe race).
     return card;
   } catch (err) {
     if (!saved && createdTokenId) {
@@ -968,7 +763,6 @@ export async function acceptDeviceBindImpl(client, pairInput, opts = {}) {
     await burnOrCloseRoomOnError(client, roomId, roomToken, err, opts.signal);
     throw err;
   } finally {
-    zeroBytes(hs.sessionKey);
-    zeroBytes(hs.prk);
+    zeroHandshakeSecrets(hs);
   }
 }
