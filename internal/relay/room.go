@@ -348,8 +348,9 @@ func (rm *RoomManager) PostMessage(roomID, token, kind, msgB64 string, now time.
 		})
 		if len(room.ControlMsgs) > MaxControlRingSize {
 			clear(room.ControlMsgs[0].raw)
-			room.ControlMsgs[0] = storedRoomMsg{}
-			room.ControlMsgs = room.ControlMsgs[1:]
+			copy(room.ControlMsgs, room.ControlMsgs[1:])
+			room.ControlMsgs[len(room.ControlMsgs)-1] = storedRoomMsg{}
+			room.ControlMsgs = room.ControlMsgs[:MaxControlRingSize]
 		}
 	}
 
