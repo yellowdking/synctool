@@ -98,6 +98,7 @@ Key Flags (env SYNCTOOL_* also supported):
   --spool                 Offline spool backend: auto|off|memory|disk (default "auto", env SYNCTOOL_SPOOL)
   --spool-ephemeral-wrap  Wrap disk spool items with RAM-only 32B keys (default false, env SYNCTOOL_SPOOL_EPHEMERAL_WRAP)
   --tls                   TLS mode: selfsigned|cert|off (default "selfsigned", env SYNCTOOL_TLS)
+  --tls-auto-renew        Auto-renew self-signed cert before expiry (default true, env SYNCTOOL_TLS_AUTO_RENEW)
   --tls-cert              Certificate PEM path for --tls=cert (env SYNCTOOL_TLS_CERT)
   --tls-key               Private key PEM path for --tls=cert (env SYNCTOOL_TLS_KEY)
   --data-dir              State/cert/spool directory (default "/data", env SYNCTOOL_DATA_DIR)
@@ -148,6 +149,7 @@ func parseConfigFlagsExt(name string, args []string, withRotateFlags bool) (rela
 	fs.StringVar(&spoolStr, "spool", spoolStr, "offline spool mode: auto|off|memory|disk")
 	fs.BoolVar(&cfg.SpoolEphemeralWrap, "spool-ephemeral-wrap", cfg.SpoolEphemeralWrap, "wrap disk spool items with RAM-only 32B ephemeral keys")
 	fs.StringVar(&tlsStr, "tls", tlsStr, "TLS mode: selfsigned|cert|off")
+	fs.BoolVar(&cfg.TLSAutoRenew, "tls-auto-renew", cfg.TLSAutoRenew, "auto-renew self-signed cert before expiry")
 	fs.StringVar(&cfg.TLSCertPath, "tls-cert", cfg.TLSCertPath, "TLS certificate PEM path")
 	fs.StringVar(&cfg.TLSKeyPath, "tls-key", cfg.TLSKeyPath, "TLS private key PEM path")
 	fs.StringVar(&cfg.DataDir, "data-dir", cfg.DataDir, "persistent data directory")
@@ -399,7 +401,7 @@ func runServe(args []string) int {
 		fmt.Fprintf(os.Stdout, "\n[first-run TTY only] Onboarding URI:\n%s\n\n", relay.BuildRelayURI(origin, spkiHex, rc.AccessKey))
 	}
 
-	exp, rot := srv.Certs().Status(time.Now())
+	exp, rot := srv.Certs().Status(rc.NowFunc())
 	if rot {
 		logger.Printf("WARN: TLS certificate expires at %s (<30 days remaining); run 'synctool-relay cert-rotate'", time.Unix(exp, 0).UTC().Format(time.RFC3339))
 	}
@@ -417,6 +419,7 @@ func runServe(args []string) int {
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -435,7 +438,9 @@ func runServe(args []string) int {
 		logger.Printf("received signal %s, shutting down...", sig)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(ctx)
+		if err := httpSrv.Shutdown(ctx); err != nil {
+			_ = httpSrv.Close()
+		}
 		return 0
 	case serveErr := <-errCh:
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -491,6 +496,7 @@ func runHealthcheck(args []string) int {
 	transport := &http.Transport{
 		DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
 	}
+	defer transport.CloseIdleConnections()
 	if cfg.TLSMode == relay.TLSSelfSigned {
 		// Pin strictly to local cert.pem SPKI SHA-256 (never skip verification!).
 		certPath := filepath.Join(cfg.DataDir, "cert.pem")

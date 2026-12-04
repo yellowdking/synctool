@@ -245,3 +245,63 @@ func TestSpoolEphemeralWrapCLIFlagAndEnv(t *testing.T) {
 		t.Fatalf("expected --spool-ephemeral-wrap=true with --spool=disk, got %+v (err=%v)", cfgFlagTrue, err)
 	}
 }
+
+func TestTLSAutoRenewCLIFlagEnvAndStartupPreservePin(t *testing.T) {
+	// 1. Default TLSAutoRenew=true; SYNCTOOL_TLS_AUTO_RENEW=false disables; CLI flag overrides env.
+	cfgDefault, err := parseConfigFlags("serve", nil)
+	if err != nil || !cfgDefault.TLSAutoRenew {
+		t.Fatalf("expected default TLSAutoRenew=true, got %v (err=%v)", cfgDefault.TLSAutoRenew, err)
+	}
+
+	t.Setenv("SYNCTOOL_TLS_AUTO_RENEW", "false")
+	cfgEnvFalse, err := parseConfigFlags("serve", nil)
+	if err != nil || cfgEnvFalse.TLSAutoRenew {
+		t.Fatalf("expected env SYNCTOOL_TLS_AUTO_RENEW=false, got %v (err=%v)", cfgEnvFalse.TLSAutoRenew, err)
+	}
+
+	cfgFlagTrue, err := parseConfigFlags("serve", []string{"--tls-auto-renew=true"})
+	if err != nil || !cfgFlagTrue.TLSAutoRenew {
+		t.Fatalf("expected --tls-auto-renew=true to override env, got %v (err=%v)", cfgFlagTrue.TLSAutoRenew, err)
+	}
+	t.Setenv("SYNCTOOL_TLS_AUTO_RENEW", "")
+
+	// 2. Startup auto-renewal renews an expiring (<30d) cert while keeping SPKI pin identical.
+	dir := t.TempDir()
+	if code := run([]string{"init", "--data-dir", dir, "--public-host", "127.0.0.1", "--listen", "127.0.0.1:54843"}); code != 0 {
+		t.Fatalf("init failed: %d", code)
+	}
+	bInit, err := relay.LoadCertBundle(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate 715 days passing (only 15 days remaining <= 30d threshold).
+	futureNow := time.Now().UTC().Add(715 * 24 * time.Hour)
+	cfg := relay.DefaultConfig()
+	cfg.ListenAddr = "127.0.0.1:0"
+	cfg.PublicHost = "127.0.0.1"
+	cfg.Profile = relay.ProfileNano
+	cfg.Spool = relay.SpoolOff
+	cfg.TLSMode = relay.TLSSelfSigned
+	cfg.DataDir = dir
+	cfg.DisableMemTune = true
+	cfg.NowFunc = func() time.Time { return futureNow }
+
+	rc, err := cfg.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := relay.NewServer(rc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	bRenewed := srv.Certs().Current()
+	if bRenewed.SPKISHA256Hex != bInit.SPKISHA256Hex {
+		t.Fatalf("startup auto-renewal changed SPKI pin: want %s got %s", bInit.SPKISHA256Hex, bRenewed.SPKISHA256Hex)
+	}
+	if _, rot := srv.Certs().Status(futureNow); rot {
+		t.Fatal("expected auto-renewed cert to have >30d remaining validity")
+	}
+}
