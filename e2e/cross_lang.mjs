@@ -36,6 +36,7 @@ import { runHardeningAndSelfHealingScenarios } from './cross_lang_hardening.mjs'
 async function main() {
   const workDir = makeTempDir('synctool-cross-e2e-');
   const activeRelays = [];
+  const activeClients = [];
   try {
     const { relayBin, cliBin } = buildBinaries(workDir);
 
@@ -65,6 +66,7 @@ async function main() {
       appId: 'com.yellowdking.notes',
       label: 'TS-Bob',
     });
+    activeClients.push(tsB);
     await tsB.registerMailbox();
     const tsBId = await tsB.getIdentity();
     const tsBMb = await tsB.getMailboxIdentity();
@@ -79,6 +81,7 @@ async function main() {
         accessKey: relayTLS.parsed.accessKey,
       },
     });
+    activeClients.push(badPinClient);
     await assert.rejects(() => badPinClient.ping(), (err) => err instanceof SyncError && err.code === ErrorCode.ERR_TLS_PIN_MISMATCH);
 
     const badKeyClient = new SyncClient({
@@ -89,6 +92,7 @@ async function main() {
         accessKey: 'wrong-key-0123456789abcdefghijklmnopqrstuvwxyz',
       },
     });
+    activeClients.push(badKeyClient);
     await assert.rejects(() => badKeyClient.ping(), (err) => err instanceof SyncError && err.code === ErrorCode.ERR_AUTH_FAILED);
     log('   Verified SPKI Pin mismatch rejection & wrong AccessKey silent 404.');
 
@@ -97,6 +101,7 @@ async function main() {
       relay: relayTLS.relayURI,
       clockOffsetSec: -300,
     });
+    activeClients.push(skewedTS);
     const skewPing = await skewedTS.ping();
     assert.equal(skewPing.proto_v, 1);
     assert.ok(Math.abs(skewPing.clock_offset_sec) <= 5, `expected calibrated clock offset near 0, got ${skewPing.clock_offset_sec}`);
@@ -344,6 +349,7 @@ async function main() {
       appId: 'com.yellowdking.notes',
       label: 'TS-Carol',
     });
+    activeClients.push(tsC);
     await tsC.registerMailbox();
 
     // Pair Go-Alice <-> TS-Carol via QR OOB
@@ -394,6 +400,9 @@ async function main() {
 
     log('ALL CROSS-LANGUAGE E2E SCENARIOS PASSED 100%!');
   } finally {
+    for (const c of activeClients) {
+      await c.close().catch(() => {});
+    }
     for (const r of activeRelays) {
       await r.stop().catch(() => {});
     }

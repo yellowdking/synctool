@@ -20,6 +20,7 @@ Options:
   --spool-ephemeral-wrap [bool]  Wrap disk spool with RAM-only 32B ephemeral key (default: false, env SYNCTOOL_SPOOL_EPHEMERAL_WRAP)
   --listen <addr>                Listen address (default: :54843, env SYNCTOOL_LISTEN)
   --tls <selfsigned|cert|off>    TLS mode (default: selfsigned, env SYNCTOOL_TLS)
+  --tls-auto-renew [bool]        Auto-renew self-signed cert before expiry (default: true, env SYNCTOOL_TLS_AUTO_RENEW)
   --tls-cert <path>              Certificate PEM path when --tls=cert (env SYNCTOOL_TLS_CERT)
   --tls-key <path>               Private key PEM path when --tls=cert (env SYNCTOOL_TLS_KEY)
   --cors-origins <origins>       Comma-separated allowed CORS origins or * (env SYNCTOOL_CORS_ORIGINS)
@@ -35,6 +36,7 @@ CLI_SPOOL=""
 CLI_SPOOL_WRAP=""
 CLI_LISTEN=""
 CLI_TLS=""
+CLI_TLS_AUTO_RENEW=""
 CLI_TLS_CERT=""
 CLI_TLS_KEY=""
 CLI_CORS_ORIGINS=""
@@ -81,6 +83,19 @@ while [ "$#" -gt 0 ]; do
       CLI_TLS="$2"; shift 2 ;;
     --tls=*)
       CLI_TLS="${1#*=}"; shift ;;
+    --tls-auto-renew)
+      if [ "$#" -ge 2 ]; then
+        case "$2" in
+          1|true|TRUE|yes|YES|on|ON|0|false|FALSE|no|NO|off|OFF)
+            CLI_TLS_AUTO_RENEW="$2"; shift 2 ;;
+          *)
+            CLI_TLS_AUTO_RENEW="true"; shift ;;
+        esac
+      else
+        CLI_TLS_AUTO_RENEW="true"; shift
+      fi ;;
+    --tls-auto-renew=*)
+      CLI_TLS_AUTO_RENEW="${1#*=}"; shift ;;
     --tls-cert)
       [ "$#" -ge 2 ] || { echo "missing value for --tls-cert" >&2; exit 2; }
       CLI_TLS_CERT="$2"; shift 2 ;;
@@ -121,6 +136,7 @@ done
 [ -n "$CLI_SPOOL_WRAP" ] && SYNCTOOL_SPOOL_EPHEMERAL_WRAP="$CLI_SPOOL_WRAP"
 [ -n "$CLI_LISTEN" ] && SYNCTOOL_LISTEN="$CLI_LISTEN"
 [ -n "$CLI_TLS" ] && SYNCTOOL_TLS="$CLI_TLS"
+[ -n "$CLI_TLS_AUTO_RENEW" ] && SYNCTOOL_TLS_AUTO_RENEW="$CLI_TLS_AUTO_RENEW"
 [ -n "$CLI_TLS_CERT" ] && SYNCTOOL_TLS_CERT="$CLI_TLS_CERT"
 [ -n "$CLI_TLS_KEY" ] && SYNCTOOL_TLS_KEY="$CLI_TLS_KEY"
 [ -n "$CLI_CORS_ORIGINS" ] && SYNCTOOL_CORS_ORIGINS="$CLI_CORS_ORIGINS"
@@ -192,6 +208,7 @@ if [ -f "$ENV_FILE" ]; then
   SAVED_SPOOL_WRAP="${SYNCTOOL_SPOOL_EPHEMERAL_WRAP-__UNSET__}"
   SAVED_LISTEN="${SYNCTOOL_LISTEN-__UNSET__}"
   SAVED_TLS="${SYNCTOOL_TLS-__UNSET__}"
+  SAVED_TLS_AUTO_RENEW="${SYNCTOOL_TLS_AUTO_RENEW-__UNSET__}"
   SAVED_TLS_CERT="${SYNCTOOL_TLS_CERT-__UNSET__}"
   SAVED_TLS_KEY="${SYNCTOOL_TLS_KEY-__UNSET__}"
   SAVED_CORS="${SYNCTOOL_CORS_ORIGINS-__UNSET__}"
@@ -206,6 +223,7 @@ if [ -f "$ENV_FILE" ]; then
   [ "$SAVED_SPOOL_WRAP" != "__UNSET__" ] && SYNCTOOL_SPOOL_EPHEMERAL_WRAP="$SAVED_SPOOL_WRAP"
   [ "$SAVED_LISTEN" != "__UNSET__" ] && SYNCTOOL_LISTEN="$SAVED_LISTEN"
   [ "$SAVED_TLS" != "__UNSET__" ] && SYNCTOOL_TLS="$SAVED_TLS"
+  [ "$SAVED_TLS_AUTO_RENEW" != "__UNSET__" ] && SYNCTOOL_TLS_AUTO_RENEW="$SAVED_TLS_AUTO_RENEW"
   [ "$SAVED_TLS_CERT" != "__UNSET__" ] && SYNCTOOL_TLS_CERT="$SAVED_TLS_CERT"
   [ "$SAVED_TLS_KEY" != "__UNSET__" ] && SYNCTOOL_TLS_KEY="$SAVED_TLS_KEY"
   [ "$SAVED_CORS" != "__UNSET__" ] && SYNCTOOL_CORS_ORIGINS="$SAVED_CORS"
@@ -222,6 +240,7 @@ SYNCTOOL_SPOOL=${SYNCTOOL_SPOOL:-auto}
 # 开启后使用纯内存 32B 瞬态密钥流式包裹磁盘暂存，实现抗快照密码学粉碎
 SYNCTOOL_SPOOL_EPHEMERAL_WRAP=${SYNCTOOL_SPOOL_EPHEMERAL_WRAP:-false}
 SYNCTOOL_TLS=${SYNCTOOL_TLS:-selfsigned}
+SYNCTOOL_TLS_AUTO_RENEW=${SYNCTOOL_TLS_AUTO_RENEW:-true}
 SYNCTOOL_TLS_CERT=${SYNCTOOL_TLS_CERT:-}
 SYNCTOOL_TLS_KEY=${SYNCTOOL_TLS_KEY:-}
 SYNCTOOL_CORS_ORIGINS=${SYNCTOOL_CORS_ORIGINS:-}
@@ -237,15 +256,7 @@ set -a
 . "$ENV_FILE"
 set +a
 
-INIT_ARGS="--data-dir $STATE_DIR --public-host ${SYNCTOOL_PUBLIC_HOST:-} --listen ${SYNCTOOL_LISTEN:-:54843} --profile ${SYNCTOOL_PROFILE:-auto} --spool ${SYNCTOOL_SPOOL:-auto} --tls ${SYNCTOOL_TLS:-selfsigned}"
-if [ -n "${SYNCTOOL_TLS_CERT:-}" ]; then
-  INIT_ARGS="$INIT_ARGS --tls-cert ${SYNCTOOL_TLS_CERT}"
-fi
-if [ -n "${SYNCTOOL_TLS_KEY:-}" ]; then
-  INIT_ARGS="$INIT_ARGS --tls-key ${SYNCTOOL_TLS_KEY}"
-fi
-# shellcheck disable=SC2086
-"$BIN_PATH" init $INIT_ARGS
+"$BIN_PATH" init --data-dir "$STATE_DIR"
 chown -R synctool:synctool "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
