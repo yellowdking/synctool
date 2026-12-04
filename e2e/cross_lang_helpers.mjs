@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -108,25 +109,47 @@ export async function startRelayProcess(relayBin, opts) {
   let stderrBuf = '';
   child.stderr.on('data', (d) => { stderrBuf += d.toString(); });
 
+  const stopChildAndClean = () => new Promise((resolve) => {
+    const cleanupDir = () => {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+      resolve();
+    };
+    if (child.exitCode !== null || child.signalCode !== null) {
+      cleanupDir();
+      return;
+    }
+    child.once('exit', cleanupDir);
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 2000).unref();
+  });
+
   // Wait until relay responds to ping from TS client.
   const probeClient = new SyncClient({ relay: relayURI, label: 'probe' });
   const deadline = Date.now() + 10_000;
   let ready = false;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
-      throw new Error(`synctool-relay exited early (${child.exitCode}): ${stderrBuf}`);
+  try {
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null) {
+        throw new Error(`synctool-relay exited early (${child.exitCode}): ${stderrBuf}`);
+      }
+      try {
+        await probeClient.ping();
+        ready = true;
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 100));
+      }
     }
-    try {
-      await probeClient.ping();
-      ready = true;
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 100));
+    if (!ready) {
+      throw new Error(`synctool-relay did not become ready in time:\n${stderrBuf}`);
     }
-  }
-  if (!ready) {
-    child.kill('SIGTERM');
-    throw new Error(`synctool-relay did not become ready in time:\n${stderrBuf}`);
+  } catch (err) {
+    await stopChildAndClean();
+    throw err;
+  } finally {
+    await probeClient.close().catch(() => {});
   }
 
   return {
@@ -134,23 +157,7 @@ export async function startRelayProcess(relayBin, opts) {
     parsed,
     dataDir,
     port,
-    stop() {
-      return new Promise((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          fs.rmSync(dataDir, { recursive: true, force: true });
-          resolve();
-          return;
-        }
-        child.once('exit', () => {
-          fs.rmSync(dataDir, { recursive: true, force: true });
-          resolve();
-        });
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        }, 2000).unref();
-      });
-    },
+    stop: stopChildAndClean,
   };
 }
 
@@ -263,33 +270,38 @@ export async function runProfileSpoolOffAndProxyScenarios({
 
   const tsNanoA = new SyncClient({ relay: relayNano.relayURI, keyStore: new MemoryKeyStore(), label: 'TS-Nano-A' });
   const tsNanoB = new SyncClient({ relay: relayNano.relayURI, keyStore: new MemoryKeyStore(), label: 'TS-Nano-B' });
-  const nanoCaps = await tsNanoA.capabilities();
-  assert.equal(nanoCaps.profile, 'nano');
-  assert.equal(nanoCaps.streaming.max_transport_chunk_bytes, 262208);
-  assert.equal(nanoCaps.spool.max_item_bytes, 4 * 1024 * 1024);
+  try {
+    const nanoCaps = await tsNanoA.capabilities();
+    assert.equal(nanoCaps.profile, 'nano');
+    assert.equal(nanoCaps.streaming.max_transport_chunk_bytes, 262208);
+    assert.equal(nanoCaps.spool.max_item_bytes, 4 * 1024 * 1024);
 
-  let nanoOfferUri = null;
-  let nanoAcceptP = null;
-  await tsNanoA.startDeviceBind({
-    mode: 1,
-    timeoutMs: 15_000,
-    onOfferReady: (o) => {
-      nanoOfferUri = o.pairUri;
-      nanoAcceptP = tsNanoB.acceptDeviceBind(nanoOfferUri, { timeoutMs: 15_000 });
-    },
-  });
-  await nanoAcceptP;
-  const nanoBId = (await tsNanoB.getIdentity()).deviceId;
+    let nanoOfferUri = null;
+    let nanoAcceptP = null;
+    await tsNanoA.startDeviceBind({
+      mode: 1,
+      timeoutMs: 15_000,
+      onOfferReady: (o) => {
+        nanoOfferUri = o.pairUri;
+        nanoAcceptP = tsNanoB.acceptDeviceBind(nanoOfferUri, { timeoutMs: 15_000 });
+      },
+    });
+    await nanoAcceptP;
+    const nanoBId = (await tsNanoB.getIdentity()).deviceId;
 
-  const big5M = crypto.randomBytes(4 * 1024 * 1024 + 4096);
-  await assert.rejects(
-    () => tsNanoA.sendToDevice(nanoBId, {
-      schema: 'video.v1',
-      blobs: [blobFromBytes(big5M, { role: 'video', name: 'huge.mp4' })],
-    }),
-    (err) => err instanceof SyncError && err.code === ErrorCode.ERR_OFFLINE_QUOTA_EXCEEDED,
-  );
-  log('   --profile=nano 262,208 B chunk & 4 MiB quota enforcement passed!');
+    const big5M = crypto.randomBytes(4 * 1024 * 1024 + 4096);
+    await assert.rejects(
+      () => tsNanoA.sendToDevice(nanoBId, {
+        schema: 'video.v1',
+        blobs: [blobFromBytes(big5M, { role: 'video', name: 'huge.mp4' })],
+      }),
+      (err) => err instanceof SyncError && err.code === ErrorCode.ERR_OFFLINE_QUOTA_EXCEEDED,
+    );
+    log('   --profile=nano 262,208 B chunk & 4 MiB quota enforcement passed!');
+  } finally {
+    await tsNanoA.close().catch(() => {});
+    await tsNanoB.close().catch(() => {});
+  }
 
   // =========================================================================
   // SCENARIO 6: Manual --spool=off Kill-Switch + Mode A Flow 2 Direct (Go <-> TS)
@@ -313,68 +325,73 @@ export async function runProfileSpoolOffAndProxyScenarios({
     keyStore: new MemoryKeyStore(),
     label: 'TS-Off',
   });
-  const offReg = await tsOff.registerMailbox();
-  assert.equal(offReg.registered, false);
-  await assert.rejects(
-    () => tsOff.registerMailbox({ strict: true }),
-    (err) => err instanceof SyncError && err.code === ErrorCode.ERR_SPOOL_DISABLED,
-  );
+  try {
+    const offReg = await tsOff.registerMailbox();
+    assert.equal(offReg.registered, false);
+    await assert.rejects(
+      () => tsOff.registerMailbox({ strict: true }),
+      (err) => err instanceof SyncError && err.code === ErrorCode.ERR_SPOOL_DISABLED,
+    );
 
-  // Pair Go-Off <-> TS-Off cleanly under --spool=off!
-  const goPairOff = spawnCLIInteractive(cliBin, goConfigOff, ['pair', 'offer', '--mode', 'qr', '--label', 'Go-Off']);
-  const offerOff = await goPairOff.waitForEvent((e) => e.type === 'event' && e.event === 'offer_ready');
-  const tsCardOff = await tsOff.acceptDeviceBind(offerOff.pair_uri, { label: 'TS-Off' });
-  const goPairOffRes = await goPairOff.done;
-  assert.equal(goPairOffRes.code, 0);
-  assert.equal(tsCardOff.mailbox_id, null);
+    // Pair Go-Off <-> TS-Off cleanly under --spool=off!
+    const goPairOff = spawnCLIInteractive(cliBin, goConfigOff, ['pair', 'offer', '--mode', 'qr', '--label', 'Go-Off']);
+    const offerOff = await goPairOff.waitForEvent((e) => e.type === 'event' && e.event === 'offer_ready');
+    const tsCardOff = await tsOff.acceptDeviceBind(offerOff.pair_uri, { label: 'TS-Off' });
+    const goPairOffRes = await goPairOff.done;
+    assert.equal(goPairOffRes.code, 0);
+    assert.equal(tsCardOff.mailbox_id, null);
 
-  // 6A: Go CLI send --to TS-Off --mode pipe -> TS receiveDirect (zero-disk!)
-  const goDirectSend = spawnCLIInteractive(cliBin, goConfigOff, [
-    'send', '--to', goPairOffRes.result.device_id,
-    '--mode', 'pipe',
-    '--schema', 'note.direct.v1',
-    '--text', 'Go-To-TS-Direct-NoSpool',
-    '--file', `${payloadPath}:video`,
-  ]);
-  const directOfferGo = await goDirectSend.waitForEvent((e) => e.type === 'event' && e.event === 'offer_ready');
-  let tsDirectBytes = null;
-  let tsDirectManifest = null;
-  await tsOff.receiveDirect(directOfferGo.pair_uri, async ({ manifest, blobs }) => {
-    tsDirectManifest = manifest;
-    tsDirectBytes = blobs[0].bytes;
-  });
-  const goDirectSendRes = await goDirectSend.done;
-  assert.equal(goDirectSendRes.code, 0, `Go direct pipe send failed: ${JSON.stringify(goDirectSendRes)}`);
-  assert.equal(tsDirectManifest.inline_payload.text, 'Go-To-TS-Direct-NoSpool');
-  assert.equal(sha256Hex(tsDirectBytes), payloadSha);
+    // 6A: Go CLI send --to TS-Off --mode pipe -> TS receiveDirect (zero-disk!)
+    const goDirectSend = spawnCLIInteractive(cliBin, goConfigOff, [
+      'send', '--to', goPairOffRes.result.device_id,
+      '--mode', 'pipe',
+      '--schema', 'note.direct.v1',
+      '--text', 'Go-To-TS-Direct-NoSpool',
+      '--file', `${payloadPath}:video`,
+    ]);
+    const directOfferGo = await goDirectSend.waitForEvent((e) => e.type === 'event' && e.event === 'offer_ready');
+    let tsDirectBytes = null;
+    let tsDirectManifest = null;
+    await tsOff.receiveDirect(directOfferGo.pair_uri, async ({ manifest, blobs }) => {
+      tsDirectManifest = manifest;
+      tsDirectBytes = blobs[0].bytes;
+    });
+    const goDirectSendRes = await goDirectSend.done;
+    assert.equal(goDirectSendRes.code, 0, `Go direct pipe send failed: ${JSON.stringify(goDirectSendRes)}`);
+    assert.equal(tsDirectManifest.inline_payload.text, 'Go-To-TS-Direct-NoSpool');
+    assert.equal(sha256Hex(tsDirectBytes), payloadSha);
 
-  // 6B: TS sendToDevice(deliveryMode:'pipe') -> Go CLI recv (zero-disk!)
-  const goDirectOut = path.join(workDir, 'go-direct-out');
-  let goDirectRecvP = null;
-  await tsOff.sendToDevice(
-    initOff.result.device_id,
-    {
-      schema: 'note.direct.v1',
-      inlinePayload: { text: 'TS-To-Go-Direct-NoSpool' },
-      blobs: [blobFromBytes(payloadBytes, { role: 'video', name: 'direct_ts.mp4' })],
-    },
-    {
-      deliveryMode: 'pipe',
-      onOfferReady: (offer) => {
-        goDirectRecvP = runCLI(cliBin, goConfigOff, ['recv', '--out', goDirectOut, offer.pairUri]);
+    // 6B: TS sendToDevice(deliveryMode:'pipe') -> Go CLI recv (zero-disk!)
+    const goDirectOut = path.join(workDir, 'go-direct-out');
+    let goDirectRecvP = null;
+    await tsOff.sendToDevice(
+      initOff.result.device_id,
+      {
+        schema: 'note.direct.v1',
+        inlinePayload: { text: 'TS-To-Go-Direct-NoSpool' },
+        blobs: [blobFromBytes(payloadBytes, { role: 'video', name: 'direct_ts.mp4' })],
       },
-    },
-  );
-  const goDirectRecvRes = await goDirectRecvP;
-  assert.equal(goDirectRecvRes.code, 0, `Go direct pipe recv failed: ${JSON.stringify(goDirectRecvRes)}`);
-  assert.equal(goDirectRecvRes.result.manifest.inline_payload.text, 'TS-To-Go-Direct-NoSpool');
-  assert.equal(sha256Hex(fs.readFileSync(goDirectRecvRes.result.files[0])), payloadSha);
-  log('   --spool=off kill-switch + cross-language Mode A direct (m=0&p=direct) passed both directions!');
+      {
+        deliveryMode: 'pipe',
+        onOfferReady: (offer) => {
+          goDirectRecvP = runCLI(cliBin, goConfigOff, ['recv', '--out', goDirectOut, offer.pairUri]);
+        },
+      },
+    );
+    const goDirectRecvRes = await goDirectRecvP;
+    assert.equal(goDirectRecvRes.code, 0, `Go direct pipe recv failed: ${JSON.stringify(goDirectRecvRes)}`);
+    assert.equal(goDirectRecvRes.result.manifest.inline_payload.text, 'TS-To-Go-Direct-NoSpool');
+    assert.equal(sha256Hex(fs.readFileSync(goDirectRecvRes.result.files[0])), payloadSha);
+    log('   --spool=off kill-switch + cross-language Mode A direct (m=0&p=direct) passed both directions!');
+  } finally {
+    await tsOff.close().catch(() => {});
+  }
 
   // =========================================================================
   // SCENARIO 7: Reverse Proxy Mode (--tls=off + --trust-proxies=127.0.0.1/32)
+  //             + Standardized X-Sync-Client Header Verification
   // =========================================================================
-  log('7. Starting real synctool-relay (--tls=off, --trust-proxies=127.0.0.1/32)...');
+  log('7. Starting real synctool-relay (--tls=off, --trust-proxies=127.0.0.1/32) & checking X-Sync-Client headers...');
   const relayProxy = await startRelayProcess(relayBin, {
     tlsMode: 'off',
     profile: 'standard',
@@ -383,13 +400,47 @@ export async function runProfileSpoolOffAndProxyScenarios({
   });
   activeRelays.push(relayProxy);
 
+  const seenClientAgents = [];
+  const spyProxy = http.createServer((req, res) => {
+    seenClientAgents.push(req.headers['x-sync-client']);
+    const fwd = http.request(
+      {
+        hostname: '127.0.0.1',
+        port: relayProxy.port,
+        path: req.url,
+        method: req.method,
+        headers: { ...req.headers, 'x-forwarded-for': '198.51.100.10' },
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode || 502, upRes.headers);
+        upRes.pipe(res);
+      },
+    );
+    fwd.on('error', () => {
+      if (!res.headersSent) res.writeHead(502);
+      res.end();
+    });
+    req.pipe(fwd);
+  });
+  await new Promise((r) => spyProxy.listen(0, '127.0.0.1', r));
+  const spyOrigin = `http://127.0.0.1:${spyProxy.address().port}`;
+  const spyURI = `synctool://relay?v=1&u=${encodeURIComponent(spyOrigin)}#k=${relayProxy.parsed.accessKey}`;
+
   const goConfigProxy = path.join(workDir, 'go-proxy-cfg');
-  const initProxy = await runCLI(cliBin, goConfigProxy, ['init', '--stdin', '--label', 'Go-Proxy'], `${relayProxy.relayURI}\n`);
-  assert.equal(initProxy.code, 0);
-  const tsProxy = new SyncClient({ relay: relayProxy.relayURI, label: 'TS-Proxy' });
-  const proxyPing = await tsProxy.ping();
-  assert.equal(proxyPing.profile, 'standard');
-  assert.equal(proxyPing.spool_backend, 'memory');
-  assert.equal(proxyPing.cert_expires_at, 0);
-  log('   Reverse-proxy --tls=off + TRUSTED_PROXIES mode passed for Go CLI & TS SDK!');
+  const tsProxy = new SyncClient({ relay: spyURI, label: 'TS-Proxy' });
+  try {
+    const initProxy = await runCLI(cliBin, goConfigProxy, ['init', '--stdin', '--label', 'Go-Proxy'], `${spyURI}\n`);
+    assert.equal(initProxy.code, 0);
+    const proxyPing = await tsProxy.ping();
+    assert.equal(proxyPing.profile, 'standard');
+    assert.equal(proxyPing.spool_backend, 'memory');
+    assert.equal(proxyPing.cert_expires_at, 0);
+    assert.ok(seenClientAgents.includes('synctool-go/1.0'), `expected X-Sync-Client synctool-go/1.0, got ${JSON.stringify(seenClientAgents)}`);
+    assert.ok(seenClientAgents.includes('synctool-ts/1.0'), `expected X-Sync-Client synctool-ts/1.0, got ${JSON.stringify(seenClientAgents)}`);
+    log('   Reverse-proxy --tls=off + TRUSTED_PROXIES + standardized X-Sync-Client (synctool-go/1.0, synctool-ts/1.0) passed!');
+  } finally {
+    await tsProxy.close().catch(() => {});
+    spyProxy.closeAllConnections?.();
+    spyProxy.close();
+  }
 }
