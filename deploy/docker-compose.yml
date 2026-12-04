@@ -33,6 +33,7 @@ services:
       # 可选：磁盘暂存纯内存 32B 瞬态密钥包裹（ACK/过期即抹零抗快照残留；重启时未领离线包裹自动作废）
       SYNCTOOL_SPOOL_EPHEMERAL_WRAP: "${SYNCTOOL_SPOOL_EPHEMERAL_WRAP:-false}"
       SYNCTOOL_TLS: "selfsigned"
+      SYNCTOOL_TLS_AUTO_RENEW: "${SYNCTOOL_TLS_AUTO_RENEW:-true}"
       SYNCTOOL_DATA_DIR: "/data"
       # 可选：允许跨源浏览器/PWA 访问的精确 Origin 列表（逗号分隔或 *；默认留空零 CORS 头保持隐身）
       SYNCTOOL_CORS_ORIGINS: "${SYNCTOOL_CORS_ORIGINS:-}"

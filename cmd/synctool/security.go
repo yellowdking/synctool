@@ -62,7 +62,7 @@ func warnSecretOnArgv(opts globalOpts, stderr io.Writer, raw string) {
 	if opts.quiet || stderr == nil || !containsURISecretFragment(raw) {
 		return
 	}
-	_, _ = fmt.Fprintln(stderr, "warning: secret URI fragment passed via command-line arguments may be visible in local process listings; prefer --stdin or SYNCTOOL_RELAY / SYNCTOOL_PAIR_URI")
+	_, _ = fmt.Fprintln(stderr, "warning: secret URI passed on command line; prefer --stdin or SYNCTOOL_RELAY / SYNCTOOL_PAIR_URI")
 }
 
 // redactSecretsInText delegates to envelope.RedactMessage so CLI and SDK share one authoritative redaction engine.
