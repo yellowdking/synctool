@@ -1,5 +1,5 @@
 import type { BlobDescriptor, Manifest, RelayCertExpiringEvent, TransferEvent } from './envelope.js';
-import type { DeviceCard, KeyStore } from './keystore.js';
+import type { DeviceCard, KeyStore, RelayProfile } from './keystore.js';
 
 export declare const DEFAULT_MAX_IN_MEMORY_BLOB_BYTES: number;
 export declare const MAX_CLOCK_SKEW_OFFSET_SEC: number;
@@ -90,10 +90,11 @@ export interface RelayCapabilities {
     max_downloads_per_chunk: number;
     max_deposit_tokens_per_mailbox: number;
   };
+  spool_ephemeral_wrap?: boolean;
 }
 
 export interface SyncClientConfig {
-  relay: string | RelayConfig;
+  relay: string | RelayConfig | RelayProfile;
   keyStore?: KeyStore;
   appId?: string;
   label?: string;
