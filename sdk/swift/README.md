@@ -18,7 +18,7 @@ Add `synctool` from GitHub (root `Package.swift` exposes `SyncToolSDK` directly)
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/yellowdking/synctool.git", from: "0.4.0")
+    .package(url: "https://github.com/yellowdking/synctool.git", from: "0.5.0")
 ],
 targets: [
     .target(
