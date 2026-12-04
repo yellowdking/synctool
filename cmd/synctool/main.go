@@ -264,7 +264,7 @@ func openClient(opts globalOpts, ks envelope.KeyStore, overrideProfile *envelope
 			if opts.jsonMode {
 				emitEvent(opts, stdout, ev)
 			} else if !opts.quiet {
-				_, _ = fmt.Fprintf(stderr, "warning: relay TLS cert expires in %d days (%s); run 'synctool-relay cert-rotate'\n", ev.DaysRemaining, ev.Severity)
+				_, _ = fmt.Fprintf(stderr, "warning: relay TLS cert expires in %d days (%s)\n", ev.DaysRemaining, ev.Severity)
 			}
 		},
 	})
@@ -536,9 +536,9 @@ func cmdPair(ctx context.Context, opts globalOpts, args []string, stdin io.Reade
 					})
 				} else if !opts.quiet {
 					if mode == synccrypto.ModeQROOB {
-						_, _ = fmt.Fprintf(stderr, "Pair URI (scan or paste privately): %s\n", info.PairURI)
+						_, _ = fmt.Fprintf(stderr, "Pair URI: %s\n", info.PairURI)
 					} else {
-						_, _ = fmt.Fprintf(stderr, "Room Code: %s (do NOT send SAS over the same chat!)\n", info.DisplayCode)
+						_, _ = fmt.Fprintf(stderr, "Room Code: %s\n", info.DisplayCode)
 					}
 				}
 			},
