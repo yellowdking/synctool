@@ -54,39 +54,43 @@ async function spawnRelayOnPort(relayBin, { port, dataDir, profile = 'nano', spo
   let stderrBuf = '';
   child.stderr.on('data', (d) => { stderrBuf += d.toString(); });
 
+  const stopKeepData = () => new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    child.once('exit', () => resolve());
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 2000).unref();
+  });
+
   return {
     relayURI,
     child,
     async waitReady(uri) {
       const probe = new SyncClient({ relay: uri, label: 'probe' });
       const deadline = Date.now() + 10_000;
-      while (Date.now() < deadline) {
-        if (child.exitCode !== null) {
-          throw new Error(`synctool-relay exited early (${child.exitCode}): ${stderrBuf}`);
+      try {
+        while (Date.now() < deadline) {
+          if (child.exitCode !== null) {
+            throw new Error(`synctool-relay exited early (${child.exitCode}): ${stderrBuf}`);
+          }
+          try {
+            await probe.ping();
+            return;
+          } catch {
+            await new Promise((r) => setTimeout(r, 80));
+          }
         }
-        try {
-          await probe.ping();
-          return;
-        } catch {
-          await new Promise((r) => setTimeout(r, 80));
-        }
+        await stopKeepData();
+        throw new Error(`synctool-relay not ready in time: ${stderrBuf}`);
+      } finally {
+        await probe.close().catch(() => {});
       }
-      child.kill('SIGTERM');
-      throw new Error(`synctool-relay not ready in time: ${stderrBuf}`);
     },
-    stopKeepData() {
-      return new Promise((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
-          resolve();
-          return;
-        }
-        child.once('exit', () => resolve());
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        }, 2000).unref();
-      });
-    },
+    stopKeepData,
   };
 }
 
@@ -102,6 +106,8 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
   let inst3 = null;
   let inst4 = null;
   let inst5 = null;
+  let tsHealBob = null;
+  let tsHealBobReopened = null;
   try {
     inst1 = await spawnRelayOnPort(relayBin, { port: healPort, dataDir: healRelayDir, profile: 'nano', spool: 'memory' });
     const healURI = inst1.relayURI;
@@ -119,7 +125,6 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
     const prevCfgEnv = process.env.SYNCTOOL_CONFIG;
     process.env.SYNCTOOL_RELAY = healURI;
     process.env.SYNCTOOL_CONFIG = tsHealCfg;
-    let tsHealBob;
     try {
       tsHealBob = SyncClient.fromEnv({ appId: 'com.yellowdking.notes', label: 'TS-Heal-Bob' });
     } finally {
@@ -136,6 +141,8 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
     assert.equal(goPairDone.code, 0);
     assert.equal(typeof tsCardOfAlice.inbound_token_hash, 'string');
     assert.equal(tsCardOfAlice.inbound_token_hash.length, 64);
+    await tsHealBob.close();
+    tsHealBob = null;
 
     // Reboot #1: Kill synctool-relay process (wiping 100% of memory mailboxes) and restart on same port!
     await inst1.stopKeepData();
@@ -143,7 +150,7 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
     await inst2.waitReady(healURI);
 
     // Re-open fresh SyncClient from disk NodeFileKeyStore -> listInbox() auto-heals TS mailbox + deposit_token!
-    const tsHealBobReopened = new SyncClient({
+    tsHealBobReopened = new SyncClient({
       relay: parseRelayURI(healURI),
       keyStore: new NodeFileKeyStore(tsHealCfg),
       appId: 'com.yellowdking.notes',
@@ -412,8 +419,11 @@ export async function runHardeningAndSelfHealingScenarios({ relayBin, cliBin, wo
     assert.equal(afterRebootList.code, 0);
     assert.equal(afterRebootList.result.length, 0, 'inbox must be empty after restart purge');
     await tsHealBobReopened.close();
+    tsHealBobReopened = null;
     log('   Real-process --spool-ephemeral-wrap cross-language E2E passed!');
   } finally {
+    if (tsHealBob) await tsHealBob.close().catch(() => {});
+    if (tsHealBobReopened) await tsHealBobReopened.close().catch(() => {});
     if (inst1) await inst1.stopKeepData().catch(() => {});
     if (inst2) await inst2.stopKeepData().catch(() => {});
     if (inst3) await inst3.stopKeepData().catch(() => {});
