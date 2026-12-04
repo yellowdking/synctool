@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -354,5 +355,141 @@ func TestSpoolEphemeralWrapCryptoShreddingRetryAndRestartPurge(t *testing.T) {
 	_ = json.Unmarshal(body, &afterRestart)
 	if len(afterRestart.Items) != 0 || afterRestart.UsedBytes != 0 {
 		t.Fatalf("expected empty mailbox and 0 used_bytes after restart purge, got %+v", afterRestart)
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, errors.New("simulated network reset")
+}
+
+func TestSpoolMultiCycleAccountingRetriesPartialErrorsAndCloseZeroing(t *testing.T) {
+	dataDir := t.TempDir()
+	srv, ts, cli, clk := newTestServerAndClient(t, func(c *Config) {
+		c.Profile = ProfileStandard
+		c.Spool = SpoolDisk
+		c.SpoolEphemeralWrap = true
+		c.DataDir = dataDir
+	})
+
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	mbID := DeriveMailboxID(pub)
+	tok, _ := GenerateAccessKey()
+	regBytes, _ := json.Marshal(map[string]any{
+		"auth_pk_b64":    base64.RawURLEncoding.EncodeToString(pub),
+		"deposit_tokens": []DepositTokenEntry{{TokenID: "dt_cycle_01", TokenHashHex: HashDepositToken(tok)}},
+	})
+	if r, b := cli.do(http.MethodPut, "/v1/mailboxes/"+mbID, reqOpts{body: regBytes, mailboxID: mbID, mailboxSK: priv}); r.StatusCode != 200 {
+		t.Fatalf("register mailbox failed: %d %s", r.StatusCode, b)
+	}
+
+	p0 := bytes.Repeat([]byte("M"), 2048)
+	p1a := bytes.Repeat([]byte("A"), 4096)
+	p1b := bytes.Repeat([]byte("B"), 4096)
+
+	for cycle := 0; cycle < 15; cycle++ {
+		initBytes, _ := json.Marshal(SpoolInitRequest{
+			MailboxID:          mbID,
+			DeclaredTotalBytes: int64(len(p0) + len(p1a)),
+			TTLSec:             120,
+			SealedHeader:       makeValidSealedHeaderB64(),
+			Parts: []SpoolPartSpec{
+				{PartID: 0, TotalBytes: int64(len(p0)), ChunkCount: 1},
+				{PartID: 1, TotalBytes: int64(len(p1a)), ChunkCount: 1},
+			},
+		})
+		r, b := cli.do(http.MethodPost, "/v1/spool/init", reqOpts{body: initBytes, depositToken: tok})
+		if r.StatusCode != http.StatusCreated {
+			t.Fatalf("cycle %d init failed: %d %s", cycle, r.StatusCode, b)
+		}
+		var ir SpoolInitResponse
+		_ = json.Unmarshal(b, &ir)
+
+		// Upload p0, then overwrite p1 with p1a -> partial failed PutChunk -> overwrite with p1b.
+		if pr, pb := cli.do(http.MethodPut, "/v1/spool/"+ir.ItemID+"/parts/0/chunks/0", reqOpts{body: p0, isStream: true, uploadToken: ir.UploadToken}); pr.StatusCode != 200 {
+			t.Fatalf("cycle %d put p0 failed: %d %s", cycle, pr.StatusCode, pb)
+		}
+		if pr, pb := cli.do(http.MethodPut, "/v1/spool/"+ir.ItemID+"/parts/1/chunks/0", reqOpts{body: p1a, isStream: true, uploadToken: ir.UploadToken}); pr.StatusCode != 200 {
+			t.Fatalf("cycle %d put p1a failed: %d %s", cycle, pr.StatusCode, pb)
+		}
+		if _, perr := srv.spool.PutChunk(t.Context(), ir.ItemID, ir.UploadToken, 1, 0, int64(len(p1b)), &failingReader{prefix: p1b[:512]}, nil, clk.Now()); perr == nil {
+			t.Fatalf("cycle %d expected partial PutChunk failure", cycle)
+		}
+		if pr, pb := cli.do(http.MethodPut, "/v1/spool/"+ir.ItemID+"/parts/1/chunks/0", reqOpts{body: p1b, isStream: true, uploadToken: ir.UploadToken}); pr.StatusCode != 200 {
+			t.Fatalf("cycle %d overwrite p1b failed: %d %s", cycle, pr.StatusCode, pb)
+		}
+
+		switch cycle % 3 {
+		case 0: // Commit + AckBurn
+			if cr, cb := cli.do(http.MethodPost, "/v1/spool/"+ir.ItemID+"/commit", reqOpts{body: []byte(`{}`), uploadToken: ir.UploadToken}); cr.StatusCode != 200 {
+				t.Fatalf("cycle %d commit failed: %d %s", cycle, cr.StatusCode, cb)
+			}
+			r, got := cli.do(http.MethodGet, "/v1/spool/"+ir.ItemID+"/parts/1/chunks/0", reqOpts{mailboxID: mbID, mailboxSK: priv})
+			if r.StatusCode != 200 || !bytes.Equal(got, p1b) {
+				t.Fatalf("cycle %d expected overwritten p1b, got status=%d len=%d", cycle, r.StatusCode, len(got))
+			}
+			if ar, ab := cli.do(http.MethodPost, "/v1/spool/"+ir.ItemID+"/ack", reqOpts{body: []byte(`{}`), mailboxID: mbID, mailboxSK: priv}); ar.StatusCode != 200 {
+				t.Fatalf("cycle %d ack failed: %d %s", cycle, ar.StatusCode, ab)
+			}
+		case 1: // Abort before Commit
+			if dr, db := cli.do(http.MethodDelete, "/v1/spool/"+ir.ItemID, reqOpts{uploadToken: ir.UploadToken}); dr.StatusCode != 200 {
+				t.Fatalf("cycle %d abort failed: %d %s", cycle, dr.StatusCode, db)
+			}
+		case 2: // Commit + TTL SweepExpired
+			if cr, cb := cli.do(http.MethodPost, "/v1/spool/"+ir.ItemID+"/commit", reqOpts{body: []byte(`{}`), uploadToken: ir.UploadToken}); cr.StatusCode != 200 {
+				t.Fatalf("cycle %d commit failed: %d %s", cycle, cr.StatusCode, cb)
+			}
+			clk.Advance(121 * time.Second)
+			srv.spool.SweepExpired(clk.Now())
+		}
+	}
+
+	// Verify exact zero accounting & zero orphan .tmp/item dirs after 15 cycles.
+	srv.spool.mu.Lock()
+	mb := srv.spool.mailboxes[mbID]
+	if srv.spool.globalUsedBytes != 0 || mb.usedBytes != 0 || mb.itemCount != 0 || len(srv.spool.items) != 0 {
+		srv.spool.mu.Unlock()
+		t.Fatalf("spool accounting drift: global=%d mbUsed=%d mbCount=%d items=%d", srv.spool.globalUsedBytes, mb.usedBytes, mb.itemCount, len(srv.spool.items))
+	}
+	srv.spool.mu.Unlock()
+
+	mbEntries, err := os.ReadDir(filepath.Join(dataDir, "spool", mbID[:2], mbID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mbEntries) != 1 || mbEntries[0].Name() != "mailbox.json" {
+		t.Fatalf("expected only mailbox.json remaining, found %v", mbEntries)
+	}
+
+	// Verify Server.Close() zeroes live item wrap keys on graceful shutdown.
+	liveInit, _ := json.Marshal(SpoolInitRequest{
+		MailboxID:          mbID,
+		DeclaredTotalBytes: int64(len(p0)),
+		SealedHeader:       makeValidSealedHeaderB64(),
+		Parts:              []SpoolPartSpec{{PartID: 0, TotalBytes: int64(len(p0)), ChunkCount: 1}},
+	})
+	_, liveBody := cli.do(http.MethodPost, "/v1/spool/init", reqOpts{body: liveInit, depositToken: tok})
+	var liveRes SpoolInitResponse
+	_ = json.Unmarshal(liveBody, &liveRes)
+	srv.spool.mu.Lock()
+	liveItem := srv.spool.items[liveRes.ItemID]
+	srv.spool.mu.Unlock()
+
+	ts.Close()
+	srv.Close()
+	srv.spool.mu.Lock()
+	shredded := liveItem.ephemeralWrapKey == ([32]byte{}) && liveItem.wrappedHeaderRaw == nil && liveItem.sealedHeader == ""
+	srv.spool.mu.Unlock()
+	if !shredded {
+		t.Fatal("Server.Close() did not shred live spool item secrets")
 	}
 }
