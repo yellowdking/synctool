@@ -376,9 +376,11 @@ func (s *SpoolStore) loadFromDisk(now time.Time) error {
 							pid, e1 := strconv.Atoi(parts[0])
 							cid, e2 := strconv.ParseUint(parts[1], 10, 32)
 							if e1 == nil && e2 == nil && f.Type()&os.ModeSymlink == 0 {
-								if info, serr := f.Info(); serr == nil && info.Mode().IsRegular() && info.Size() > 0 {
-									it.receivedSizes[chunkKey{partID: pid, txIdx: uint32(cid)}] = info.Size()
-									continue
+								if spec, validPart := it.parts[pid]; validPart && cid < uint64(spec.ChunkCount) {
+									if info, serr := f.Info(); serr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+										it.receivedSizes[chunkKey{partID: pid, txIdx: uint32(cid)}] = info.Size()
+										continue
+									}
 								}
 							}
 						}
@@ -405,6 +407,10 @@ func (s *SpoolStore) loadFromDisk(now time.Time) error {
 					diskSum += partSum
 				}
 				if !metaValid || diskSum != it.declaredTotalBytes {
+					_ = os.RemoveAll(itemPath)
+					continue
+				}
+				if _, dup := s.items[it.id]; dup {
 					_ = os.RemoveAll(itemPath)
 					continue
 				}
@@ -812,6 +818,25 @@ func (s *SpoolStore) releaseItemIO(it *spoolItem) {
 	s.mu.Unlock()
 	if purgeDir != "" {
 		_ = os.RemoveAll(purgeDir)
+	}
+}
+
+// Close zeroes all in-memory item secrets and memory-backed chunk buffers on shutdown
+// while preserving persisted non-wrapped disk spool items.
+func (s *SpoolStore) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, it := range s.items {
+		it.shredSecretsLocked()
+		if s.backend == SpoolMemory {
+			for k, b := range it.memChunks {
+				clear(b)
+				delete(it.memChunks, k)
+			}
+		}
 	}
 }
 
