@@ -214,7 +214,7 @@ object ManifestCodec {
         val dot = out.indexOf('.')
         val stem = if (dot >= 0) out.substring(0, dot) else out
         if (isWindowsReservedDeviceStem(stem)) {
-            out = "_$out"
+            out = truncateUtf8Safe("_$out", 199)
         }
         return out
     }
@@ -230,9 +230,9 @@ object ManifestCodec {
         }
     }
 
-    private fun truncateUtf8Safe(s: String, maxBytes: Int): String {
+    internal fun truncateUtf8Safe(s: String, maxBytes: Int, preserveExt: Boolean = true): String {
         if (s.toByteArray(StandardCharsets.UTF_8).size <= maxBytes) return s
-        val dot = s.lastIndexOf('.')
+        val dot = if (preserveExt) s.lastIndexOf('.') else -1
         val ext = if (dot > 0) s.substring(dot) else ""
         val safeExt = if (ext.toByteArray(StandardCharsets.UTF_8).size in 1..16 && ext.toByteArray(StandardCharsets.UTF_8).size < maxBytes) ext else ""
         val stem = if (safeExt.isNotEmpty()) s.substring(0, s.length - safeExt.length) else s
@@ -439,14 +439,28 @@ data class ReceivedBlob(
 
         val cleanName = ManifestCodec.sanitizeFilename(safeName.ifEmpty { descriptor.name })
         val dot = cleanName.lastIndexOf('.')
-        val ext = if (dot > 0) cleanName.substring(dot) else ""
+        val rawExt = if (dot > 0) cleanName.substring(dot) else ""
+        val ext = if (rawExt.toByteArray(StandardCharsets.UTF_8).size in 1..16) rawExt else ""
         val stem = if (ext.isNotEmpty()) cleanName.substring(0, cleanName.length - ext.length) else cleanName
+        val extBytes = ext.toByteArray(StandardCharsets.UTF_8).size
+        val normOut = outPath.toAbsolutePath().normalize()
 
         var targetPath: java.nio.file.Path? = null
         var outChannel: FileChannel? = null
         for (i in 0 until 10_000) {
-            val candName = if (i == 0) cleanName else "${stem}_$i$ext"
+            val candName = if (i == 0) {
+                cleanName
+            } else {
+                val suffix = "_$i"
+                val stemBudget = (199 - suffix.length - extBytes).coerceAtLeast(1)
+                val truncStem = ManifestCodec.truncateUtf8Safe(stem, stemBudget, preserveExt = false)
+                "$truncStem$suffix$ext"
+            }
             val cand = outPath.resolve(candName)
+            val normCand = cand.toAbsolutePath().normalize()
+            if (normCand.parent != normOut) {
+                throw SyncError(ErrorCode.ERR_STORAGE_IO, rawMessage = "refusing path escape outside output directory")
+            }
             if (Files.exists(cand, LinkOption.NOFOLLOW_LINKS)) {
                 continue
             }
