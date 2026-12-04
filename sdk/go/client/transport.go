@@ -215,22 +215,31 @@ func (c *Client) doSignedOnce(ctx context.Context, method, pathAndQuery string, 
 	if maxBytes <= 0 {
 		maxBytes = maxControlRespBytes
 	}
-	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, maxBytes+1))
+	readCap := maxBytes
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		if readCap > 64*1024 {
+			readCap = 64 * 1024
+		}
+	}
+	respBody, err := io.ReadAll(io.LimitReader(httpResp.Body, readCap+1))
 	if err != nil {
 		return nil, c.classifyNetErr(ctx, err)
 	}
-	if int64(len(respBody)) > maxBytes {
-		if opts.IsBinaryChunk {
-			return nil, envelope.NewError(envelope.ErrCodeChunkTooLarge, false, httpResp.StatusCode, "chunk response exceeded maximum transport chunk byte limit", nil)
-		}
-		return nil, envelope.NewError(envelope.ErrCodeBadRequest, false, httpResp.StatusCode, "relay control response exceeded 4 MiB byte limit", nil)
-	}
 	if httpResp.StatusCode >= 200 && httpResp.StatusCode < 300 {
+		if int64(len(respBody)) > maxBytes {
+			if opts.IsBinaryChunk {
+				return nil, envelope.NewError(envelope.ErrCodeChunkTooLarge, false, httpResp.StatusCode, "chunk response exceeded maximum transport chunk byte limit", nil)
+			}
+			return nil, envelope.NewError(envelope.ErrCodeBadRequest, false, httpResp.StatusCode, "relay control response exceeded 4 MiB byte limit", nil)
+		}
 		return &rawHTTPResponse{
 			StatusCode: httpResp.StatusCode,
 			Header:     httpResp.Header,
 			Body:       respBody,
 		}, nil
+	}
+	if int64(len(respBody)) > readCap {
+		respBody = respBody[:readCap]
 	}
 	if httpResp.StatusCode >= 300 && httpResp.StatusCode < 400 {
 		return nil, envelope.NewError(envelope.ErrCodeRelayUnreachable, false, httpResp.StatusCode, "relay HTTP redirect blocked for credential and SPKI pin safety", nil)
@@ -279,7 +288,7 @@ type idleWatchReadCloser struct {
 func (r *idleWatchReadCloser) Read(p []byte) (int, error) {
 	n, err := r.rc.Read(p)
 	r.mu.Lock()
-	if n > 0 && !r.closed && r.timer != nil {
+	if n > 0 && !r.closed && !r.timedOut && r.timer != nil {
 		r.timer.Reset(r.timeout)
 	}
 	timedOut := r.timedOut
@@ -485,6 +494,17 @@ func sleepWithBackoff(ctx context.Context, attempt int, causeErr error) error {
 		}
 	}
 	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func sleepShort(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
