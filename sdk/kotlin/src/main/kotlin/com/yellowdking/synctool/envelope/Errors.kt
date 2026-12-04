@@ -157,7 +157,7 @@ class SyncError(
             if (code == ErrorCode.ERR_SPOOL_DISABLED || code == ErrorCode.ERR_OFFLINE_QUOTA_EXCEEDED) {
                 return true
             }
-            val sm = details?.get("suggest_mode")?.jsonPrimitive?.contentOrNull
+            val sm = (details?.get("suggest_mode") as? JsonPrimitive)?.contentOrNull
             return sm == "pipe"
         }
 
