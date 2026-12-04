@@ -1,5 +1,4 @@
-// Internal Flow 2 Mode B Encrypted Spool delivery, localMetaKey-sealed two-phase inbox preview/fetch,
-// 60s-idle-guarded SSE watch with backoff/FIFO dedup, & 2-phase revocation.
+// Internal Flow 2 Mode B Encrypted Spool delivery, localMetaKey-sealed two-phase inbox preview/fetch, & 2-phase revocation.
 // Part of synctool v1 zero-dependency cross-platform client.
 
 import {
@@ -27,18 +26,9 @@ import {
   ErrorCode,
   MAX_ENCRYPTED_MANIFEST_BYTES,
   SyncError,
-  isAuthError,
-  isSecurityAlert,
-  isVersionMismatch,
   validateManifest,
 } from './envelope.js';
-import {
-  BoundedIdSet,
-  DEFAULT_SSE_IDLE_TIMEOUT_MS,
-  computeRetryBackoffMs,
-  iterateSSE,
-  sleepWithSignal,
-} from './client_transport.js';
+import { createTimeoutSignal, readResponseBytesWithLimit } from './client_transport.js';
 import {
   assertValidBlobPartLayout,
   assertValidBlocksPerChunk,
@@ -49,6 +39,9 @@ import {
   sendDirectModeAImpl,
   uploadPartStreaming,
 } from './client_pipe.js';
+import { isMailboxNotFoundError, watchInboxImpl } from './client_watch.js';
+
+export { watchInboxImpl };
 
 const ALLOWED_DELIVERY_MODES = new Set(['auto', 'spool', 'pipe']);
 
@@ -103,7 +96,6 @@ async function verifyCachedManifestRecord(localMetaKey, itemId, rawCached, heade
         claimedShaHex = inner.manifest_sha256.toLowerCase();
       }
     } else if (rawCached.manifest && typeof rawCached.manifest === 'object') {
-      // Backwards-compatible with Go FileKeyStore CachedManifestEntry or custom KeyStore objects
       manifest = rawCached.manifest;
       if (typeof rawCached.raw_manifest_b64u === 'string') {
         rawManifestBytes = b64uToBytes(rawCached.raw_manifest_b64u);
@@ -118,7 +110,6 @@ async function verifyCachedManifestRecord(localMetaKey, itemId, rawCached, heade
       return null;
     }
 
-    // Verify exact manifest SHA-256 matches the Ed25519-signed SealedHeader!
     if (rawManifestBytes) {
       const actualSha = await sha256(rawManifestBytes);
       if (!constantTimeEqual(actualSha, header.manifestSha256)) return null;
@@ -265,7 +256,7 @@ export async function sendToDeviceImpl(client, targetDeviceId, parcel, opts = {}
     });
 
     for (const { partId, blobKey, input } of prep.blobSecrets) {
-      const { encKey, noncePrefix } = await deriveBlobPartKeys(blobKey, prep.msgIdRaw, partId);
+      const { partPrk, encKey, noncePrefix } = await deriveBlobPartKeys(blobKey, prep.msgIdRaw, partId);
       let pDone = 0;
       const pTotal = prep.partsMeta[partId].total_bytes;
       try {
@@ -285,7 +276,9 @@ export async function sendToDeviceImpl(client, targetDeviceId, parcel, opts = {}
           },
         });
       } finally {
+        zeroBytes(partPrk);
         zeroBytes(encKey);
+        zeroBytes(noncePrefix);
       }
     }
 
@@ -307,16 +300,20 @@ export async function sendToDeviceImpl(client, targetDeviceId, parcel, opts = {}
       expiresAt: commitData.expires_at ?? initData.expires_at,
     };
   } catch (err) {
-    // ST-P1-10: immediately release uncommitted spool quota on abort or mid-upload failure
     if (!committed && itemId && uploadToken) {
-      await client
-        ._signedRequest({
-          method: 'DELETE',
-          path: `/v1/spool/${itemId}`,
-          uploadToken,
-          signal: AbortSignal.timeout(5_000),
-        })
-        .catch(() => {});
+      const { signal: timeoutSig, cleanup } = createTimeoutSignal(5_000);
+      try {
+        await client
+          ._signedRequest({
+            method: 'DELETE',
+            path: `/v1/spool/${itemId}`,
+            uploadToken,
+            signal: timeoutSig,
+          })
+          .catch(() => {});
+      } finally {
+        cleanup();
+      }
     }
     throw err;
   } finally {
@@ -325,11 +322,12 @@ export async function sendToDeviceImpl(client, targetDeviceId, parcel, opts = {}
     zeroBytes(sealed.part0NoncePrefix);
     zeroBytes(sealed.hdrKey);
     zeroBytes(sealed.hdrPrk);
+    zeroBytes(sealed.hdrNonce);
   }
 }
 
 // ============================================================================
-// Flow 2: Mode B Two-Phase Inbox (List / Fetch / Watch / Revoke)
+// Flow 2: Mode B Two-Phase Inbox (List / Fetch / Revoke)
 // ============================================================================
 
 async function fetchAndVerifyManifestPart0(client, itemMeta, header, mailboxId, signal) {
@@ -345,11 +343,14 @@ async function fetchAndVerifyManifestPart0(client, itemMeta, header, mailboxId, 
       mailboxId,
       signal,
     });
-    const ch = new Uint8Array(await res.arrayBuffer());
+    const budget = Math.min(MAX_ENCRYPTED_MANIFEST_BYTES, part0.total_bytes - p0Total);
+    const ch = await readResponseBytesWithLimit(
+      res,
+      budget,
+      ErrorCode.ERR_MANIFEST_INVALID,
+      'part_id=0 stream exceeded maximum manifest byte budget',
+    );
     p0Total += ch.length;
-    if (p0Total > MAX_ENCRYPTED_MANIFEST_BYTES || p0Total > part0.total_bytes) {
-      throw new SyncError(ErrorCode.ERR_MANIFEST_INVALID, 'part_id=0 stream exceeded maximum manifest byte budget');
-    }
     chunks.push(ch);
   }
   if (p0Total !== part0.total_bytes) {
@@ -382,9 +383,7 @@ async function fetchRawMailboxItemsWithHeal(client, mb, signal) {
     const res = await doGet();
     return await res.json();
   } catch (err) {
-    // Self-healing: if memory-spool relay restarted and returned 404 ERR_NOT_FOUND for our mailbox,
-    // transparently re-register mailbox + peer deposit_tokens once and retry!
-    if (err instanceof SyncError && err.code === ErrorCode.ERR_NOT_FOUND) {
+    if (isMailboxNotFoundError(err)) {
       await client.syncMailbox({ signal });
       const retryRes = await doGet();
       return await retryRes.json();
@@ -483,8 +482,6 @@ export async function listInboxImpl(client, opts = {}) {
 
 /**
  * Fetch, verify, deliver, record seen_msg_ids, and send signed ACK burn for a Mode B spooled parcel.
- * Enforces `inFlightMsgIds`, `SealedHeader.created_at` window, `appId` pre-filter (ST-P2-1), `PartLayout` bounds (ST-P0-2),
- * `maxInMemoryBlobBytes`, and streaming `resumePrefixReaders` (ST-P1-11).
  */
 export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
   const [selfId, mb, watermarkSec] = await Promise.all([
@@ -544,7 +541,6 @@ export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
       }
     }
 
-    // ST-P2-1: appId pre-filter — NEVER download blobs or burn another app's parcel on a shared mailbox!
     if (opts.appId && manifest.app_id !== opts.appId) {
       throw new SyncError(
         ErrorCode.ERR_INVALID_STATE,
@@ -558,7 +554,6 @@ export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
     const blocksPerChunk = knownBlocksPerChunk ?? 16;
     assertValidBlocksPerChunk(blocksPerChunk);
 
-    // ST-P0-2: validate ALL wire PartLayouts against signed Manifest BEFORE downloading any blob chunks!
     for (const blobDesc of manifest.blobs) {
       const pm = (itemMeta.parts || []).find((p) => p.part_id === blobDesc.part_id);
       if (!pm) throw new SyncError(ErrorCode.ERR_MANIFEST_INVALID, `item missing part_id=${blobDesc.part_id}`);
@@ -569,6 +564,7 @@ export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
     const startMs = Date.now();
     let bytesDone = part0Meta?.total_bytes ?? 0;
     let transferredSinceStart = 0;
+    const maxChunkBytes = blocksPerChunk * CHUNK_CIPHERTEXT_MAX;
     const maxInMemoryBlobBytes = opts.maxInMemoryBlobBytes ?? client._maxInMemoryBlobBytes;
     const blobs = [];
 
@@ -602,7 +598,7 @@ export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
               mailboxId: mb.mailboxId,
               signal: opts.signal,
             });
-            return new Uint8Array(await res.arrayBuffer());
+            return await readResponseBytesWithLimit(res, maxChunkBytes);
           },
           onChunkDone: (tx, len) => {
             bytesDone += len;
@@ -631,7 +627,6 @@ export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
       );
     }
 
-    // Atomic delivery BEFORE marking seen & ACKing burn
     await handler({ itemId, manifest, senderCard: header.senderCard, blobs });
     await client.keyStore.markSeenMsgID(header.msgId, header.createdAt, client._localNowSec());
 
@@ -678,105 +673,7 @@ export async function fetchParcelImpl(client, itemId, handler, opts = {}) {
 }
 
 /**
- * Watch mailbox events via SSE (with 60s idle read timeout, `since_ts - 1` same-second safety,
- * 4096-entry FIFO `item_id` dedup, immediate TLS/Auth error rethrow, and 250ms..5s jittered backoff).
- */
-export async function watchInboxImpl(client, { onItem, preferPoll = false, sinceTs, signal }) {
-  const mb = await client.getMailboxIdentity();
-  let highWaterTs = typeof sinceTs === 'number'
-    ? Math.max(0, Math.floor(sinceTs))
-    : Math.max(0, client._authNowSec());
-  let usePoll = preferPoll;
-  let pollCyclesSinceFallback = 0;
-  let retryAttempt = 0;
-  let healed404 = false;
-  const seenItemIds = new BoundedIdSet(4096);
-
-  while (!signal?.aborted) {
-    // Query `highWaterTs - 1` so items committed later in the same Unix second are never dropped!
-    const querySinceTs = Math.max(0, highWaterTs - 1);
-    const path = usePoll
-      ? `/v1/mailboxes/${mb.mailboxId}/events?mode=poll&wait_sec=20&since_ts=${querySinceTs}`
-      : `/v1/mailboxes/${mb.mailboxId}/events?mode=sse&since_ts=${querySinceTs}`;
-    const reqStartMs = Date.now();
-
-    try {
-      const res = await client._signedRequest({
-        method: 'GET',
-        path,
-        signMailbox: true,
-        mailboxId: mb.mailboxId,
-        signal,
-      });
-      healed404 = false;
-      if (usePoll) {
-        const data = await res.json();
-        retryAttempt = 0;
-        for (const item of data.items || []) {
-          if (typeof item.created_at === 'number') highWaterTs = Math.max(highWaterTs, item.created_at);
-          if (item.item_id && seenItemIds.has(item.item_id)) continue;
-          if (item.item_id) seenItemIds.add(item.item_id);
-          await onItem(item);
-        }
-        if (typeof data.server_ts === 'number') highWaterTs = Math.max(highWaterTs, data.server_ts);
-        if (!preferPoll) {
-          pollCyclesSinceFallback++;
-          if (pollCyclesSinceFallback >= 3) {
-            usePoll = false;
-            pollCyclesSinceFallback = 0;
-          }
-        }
-      } else {
-        let cleanlyRotated = false;
-        for await (const ev of iterateSSE(res.body, signal, { idleTimeoutMs: DEFAULT_SSE_IDLE_TIMEOUT_MS })) {
-          retryAttempt = 0;
-          if (ev.event === 'reconnect') {
-            cleanlyRotated = true;
-            break;
-          }
-          if (ev.event === 'new_item' && ev.data) {
-            let item;
-            try {
-              item = JSON.parse(ev.data);
-            } catch {
-              continue;
-            }
-            if (typeof item.created_at === 'number') highWaterTs = Math.max(highWaterTs, item.created_at);
-            if (item.item_id && seenItemIds.has(item.item_id)) continue;
-            if (item.item_id) seenItemIds.add(item.item_id);
-            await onItem(item);
-          }
-        }
-        if (!cleanlyRotated && Date.now() - reqStartMs < 500 && !signal?.aborted) {
-          await sleepWithSignal(computeRetryBackoffMs(retryAttempt++), signal);
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted || (err instanceof SyncError && err.code === ErrorCode.ERR_CANCELLED)) return;
-      if (err instanceof SyncError && err.code === ErrorCode.ERR_NOT_FOUND && !healed404) {
-        healed404 = true;
-        await client.syncMailbox({ signal });
-        continue;
-      }
-      if (
-        isAuthError(err) ||
-        isSecurityAlert(err) ||
-        isVersionMismatch(err) ||
-        (err instanceof SyncError && (err.code === ErrorCode.ERR_SPOOL_DISABLED || err.code === ErrorCode.ERR_NOT_FOUND))
-      ) {
-        throw err;
-      }
-      usePoll = true;
-      pollCyclesSinceFallback = 0;
-      await sleepWithSignal(computeRetryBackoffMs(retryAttempt++, err), signal);
-    }
-  }
-}
-
-/**
- * Two-phase precision single-device revocation (ST-P1-8):
- * 1. Immediately persists `revoked = true` + `pending_token_delete` in KeyStore (blocking local trust even if offline).
- * 2. Deletes only that peer's `deposit_token` on the relay, then deletes the record from KeyStore (retried in `syncMailbox` if offline).
+ * Two-phase precision single-device revocation (ST-P1-8).
  */
 export async function revokeDeviceImpl(client, deviceId, opts = {}) {
   const card = await client.keyStore.getDevice(deviceId);
