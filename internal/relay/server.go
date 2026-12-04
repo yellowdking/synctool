@@ -89,21 +89,9 @@ type matchedRoute struct {
 }
 
 func matchRoute(method, rawPath string) (matchedRoute, bool) {
-	if !strings.HasPrefix(rawPath, "/v1/") {
+	segs, ok := parseCleanV1Segs(rawPath)
+	if !ok {
 		return matchedRoute{}, false
-	}
-	if strings.Contains(rawPath, "..") || strings.Contains(rawPath, `\`) || strings.Contains(rawPath, "//") {
-		return matchedRoute{}, false
-	}
-	trimmed := strings.TrimPrefix(rawPath, "/v1/")
-	if trimmed == "" || strings.HasSuffix(trimmed, "/") {
-		return matchedRoute{}, false
-	}
-	segs := strings.Split(trimmed, "/")
-	for _, seg := range segs {
-		if seg == "" || seg == "." {
-			return matchedRoute{}, false
-		}
 	}
 
 	switch segs[0] {
@@ -228,34 +216,41 @@ type Server struct {
 	spool   *SpoolStore
 	logger  *log.Logger
 
-	gcWake chan struct{}
-	gcStop chan struct{}
-	gcOnce sync.Once
+	gcWake       chan struct{}
+	gcStop       chan struct{}
+	gcOnce       sync.Once
+	gcWG         sync.WaitGroup
+	shuttingDown chan struct{}
+	shutdownOnce sync.Once
 }
 
 func NewServer(cfg ResolvedConfig, logger *log.Logger) (*Server, error) {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
+	if cfg.NowFunc == nil {
+		cfg.NowFunc = time.Now
+	}
 	if !cfg.DisableMemTune {
 		ApplyMemoryTuning(cfg.Preset)
 	}
-	certs, err := NewCertManager(cfg)
+	certs, err := NewCertManagerWithLogger(cfg, logger)
 	if err != nil {
 		return nil, err
 	}
 
 	s := &Server{
-		cfg:     cfg,
-		hmacKey: DeriveRelayHMACKey(cfg.AccessKey),
-		certs:   certs,
-		guard:   NewIPGuard(cfg.Preset, cfg.TrustedProxies),
-		gate:    NewTransferGate(cfg.Preset.MaxTransferStreams, cfg.Preset.MaxTransferStreamsPerIP),
-		bw:      NewBandwidthLimiter(cfg.MaxBandwidthMbps),
-		nonces:  NewNonceCache(cfg.Preset.MaxNonceEntries, NonceCacheTTL),
-		logger:  logger,
-		gcWake:  make(chan struct{}, 1),
-		gcStop:  make(chan struct{}),
+		cfg:          cfg,
+		hmacKey:      DeriveRelayHMACKey(cfg.AccessKey),
+		certs:        certs,
+		guard:        NewIPGuard(cfg.Preset, cfg.TrustedProxies),
+		gate:         NewTransferGate(cfg.Preset.MaxTransferStreams, cfg.Preset.MaxTransferStreamsPerIP),
+		bw:           NewBandwidthLimiterWithClock(cfg.MaxBandwidthMbps, cfg.NowFunc),
+		nonces:       NewNonceCache(cfg.Preset.MaxNonceEntries, NonceCacheTTL),
+		logger:       logger,
+		gcWake:       make(chan struct{}, 1),
+		gcStop:       make(chan struct{}),
+		shuttingDown: make(chan struct{}),
 	}
 
 	wake := func() {
@@ -269,11 +264,13 @@ func NewServer(cfg ResolvedConfig, logger *log.Logger) (*Server, error) {
 	s.pipes = NewPipeHubWithMaxDuration(cfg.Preset.CopyBufBytes, cfg.RendezvousTimeout, cfg.StallTimeout, cfg.MaxChunkDuration, s.gate, s.bw)
 	spool, err := NewSpoolStore(cfg, s.bw, wake)
 	if err != nil {
+		clear(s.hmacKey[:])
 		return nil, err
 	}
 	s.spool = spool
 
-	go s.runLazyGC()
+	s.gcWG.Add(1)
+	go s.janitorLoop()
 	if s.rooms.HasActive() || s.spool.HasActiveItems() {
 		wake()
 	}
@@ -292,25 +289,61 @@ func (s *Server) Guard() *IPGuard {
 	return s.guard
 }
 
-func (s *Server) Close() {
-	s.gcOnce.Do(func() {
-		close(s.gcStop)
-		clear(s.hmacKey[:])
+// BeginShutdown signals long-lived SSE and long-poll handlers to drain cleanly.
+func (s *Server) BeginShutdown() {
+	s.shutdownOnce.Do(func() {
+		close(s.shuttingDown)
 	})
 }
 
-// runLazyGC sleeps completely with zero timer ticks while no rooms or spool items exist.
-func (s *Server) runLazyGC() {
+func (s *Server) Close() {
+	s.BeginShutdown()
+	s.gcOnce.Do(func() {
+		close(s.gcStop)
+		s.gcWG.Wait()
+		clear(s.hmacKey[:])
+		if s.spool != nil {
+			s.spool.Close()
+		}
+	})
+}
+
+// janitorLoop sweeps expired rooms/spool items and maintains TLS certificates while staying idle-friendly.
+func (s *Server) janitorLoop() {
+	defer s.gcWG.Done()
+	needsCertWatch := s.cfg.TLSMode == TLSCert || (s.cfg.TLSMode == TLSSelfSigned && s.cfg.TLSAutoRenew)
+	certInterval := s.cfg.CertCheckInterval
+	if certInterval <= 0 {
+		certInterval = CertCheckIntervalDefault
+	}
+
 	for {
 		if !s.rooms.HasActive() && !s.spool.HasActiveItems() {
-			select {
-			case <-s.gcStop:
-				return
-			case <-s.gcWake:
+			if !needsCertWatch {
+				select {
+				case <-s.gcStop:
+					return
+				case <-s.gcWake:
+				}
+			} else {
+				timer := time.NewTimer(certInterval)
+				select {
+				case <-s.gcStop:
+					timer.Stop()
+					return
+				case <-s.gcWake:
+					timer.Stop()
+				case <-timer.C:
+					s.certs.Maintain()
+				}
 			}
 		}
 
-		ticker := time.NewTicker(15 * time.Second)
+		tickDur := 15 * time.Second
+		if needsCertWatch && certInterval < tickDur {
+			tickDur = certInterval
+		}
+		ticker := time.NewTicker(tickDur)
 		for s.rooms.HasActive() || s.spool.HasActiveItems() {
 			select {
 			case <-s.gcStop:
@@ -320,6 +353,9 @@ func (s *Server) runLazyGC() {
 				now := s.cfg.NowFunc()
 				s.rooms.SweepExpired(now)
 				s.spool.SweepExpired(now)
+				if needsCertWatch {
+					s.certs.Maintain()
+				}
 			}
 		}
 		ticker.Stop()
@@ -327,7 +363,7 @@ func (s *Server) runLazyGC() {
 }
 
 func (s *Server) NewHTTPServer() *http.Server {
-	return &http.Server{
+	hs := &http.Server{
 		Addr:              s.cfg.ListenAddr,
 		Handler:           s,
 		TLSConfig:         s.certs.TLSConfig(),
@@ -339,25 +375,33 @@ func (s *Server) NewHTTPServer() *http.Server {
 		},
 		// Explicitly NO global ReadTimeout/WriteTimeout so large slow-link media streams are never killed.
 	}
+	hs.RegisterOnShutdown(s.BeginShutdown)
+	return hs
 }
 
-func isCleanV1Path(rawPath string) bool {
+func parseCleanV1Segs(rawPath string) ([]string, bool) {
 	if !strings.HasPrefix(rawPath, "/v1/") {
-		return false
+		return nil, false
 	}
 	if strings.Contains(rawPath, "..") || strings.Contains(rawPath, `\`) || strings.Contains(rawPath, "//") {
-		return false
+		return nil, false
 	}
 	trimmed := strings.TrimPrefix(rawPath, "/v1/")
 	if trimmed == "" || strings.HasSuffix(trimmed, "/") {
-		return false
+		return nil, false
 	}
-	for _, seg := range strings.Split(trimmed, "/") {
+	segs := strings.Split(trimmed, "/")
+	for _, seg := range segs {
 		if seg == "" || seg == "." {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return segs, true
+}
+
+func isCleanV1Path(rawPath string) bool {
+	_, ok := parseCleanV1Segs(rawPath)
+	return ok
 }
 
 func (s *Server) applyCORSHeaders(w http.ResponseWriter, r *http.Request) bool {
