@@ -35,6 +35,8 @@ func (tb *tokenBucket) allow(now time.Time) bool {
 			tb.tokens = tb.max
 		}
 		tb.last = now
+	} else if now.Before(tb.last) {
+		tb.last = now
 	}
 	if tb.tokens >= 1.0 {
 		tb.tokens -= 1.0
@@ -296,7 +298,6 @@ type LimitListener struct {
 	mu       sync.Mutex
 	total    int
 	perIP    map[netip.Prefix]int
-	hasProxy bool
 }
 
 func NewLimitListener(inner net.Listener, guard *IPGuard, maxTotal, maxPerIP int, nowFunc func() time.Time) *LimitListener {
@@ -310,7 +311,6 @@ func NewLimitListener(inner net.Listener, guard *IPGuard, maxTotal, maxPerIP int
 		maxTotal: maxTotal,
 		maxPerIP: maxPerIP,
 		perIP:    make(map[netip.Prefix]int, 64),
-		hasProxy: guard != nil && len(guard.trustedProxies) > 0,
 	}
 }
 
@@ -439,6 +439,7 @@ func (tg *TransferGate) Acquire(ctx context.Context, ip netip.Addr, wait time.Du
 // BandwidthLimiter provides optional global throughput pacing (in bytes/sec).
 type BandwidthLimiter struct {
 	mu         sync.Mutex
+	nowFunc    func() time.Time
 	bytesPerS  float64
 	burstBytes float64
 	tokens     float64
@@ -446,8 +447,16 @@ type BandwidthLimiter struct {
 }
 
 func NewBandwidthLimiter(mbps float64) *BandwidthLimiter {
+	return NewBandwidthLimiterWithClock(mbps, time.Now)
+}
+
+// NewBandwidthLimiterWithClock creates a BandwidthLimiter using the supplied clock function.
+func NewBandwidthLimiterWithClock(mbps float64, nowFunc func() time.Time) *BandwidthLimiter {
 	if mbps <= 0 {
 		return nil
+	}
+	if nowFunc == nil {
+		nowFunc = time.Now
 	}
 	bps := mbps * 1_000_000 / 8.0
 	burst := bps * 0.25
@@ -455,10 +464,11 @@ func NewBandwidthLimiter(mbps float64) *BandwidthLimiter {
 		burst = 65536
 	}
 	return &BandwidthLimiter{
+		nowFunc:    nowFunc,
 		bytesPerS:  bps,
 		burstBytes: burst,
 		tokens:     burst,
-		last:       time.Now(),
+		last:       nowFunc(),
 	}
 }
 
@@ -466,36 +476,59 @@ func (bl *BandwidthLimiter) WaitN(ctx context.Context, n int) error {
 	if bl == nil || n <= 0 {
 		return nil
 	}
-	for {
+	maxStep := int(bl.burstBytes)
+	if maxStep < 1 {
+		maxStep = 1
+	}
+	remaining := n
+	var sleptWall time.Duration
+	for remaining > 0 {
+		step := remaining
+		if step > maxStep {
+			step = maxStep
+		}
 		bl.mu.Lock()
-		now := time.Now()
+		now := bl.nowFunc()
 		if now.After(bl.last) {
 			bl.tokens += now.Sub(bl.last).Seconds() * bl.bytesPerS
 			if bl.tokens > bl.burstBytes {
 				bl.tokens = bl.burstBytes
 			}
 			bl.last = now
+		} else if now.Before(bl.last) {
+			bl.last = now
+		} else if sleptWall > 0 {
+			// Fallback when a frozen test clock is paired with real timer waits.
+			bl.tokens += sleptWall.Seconds() * bl.bytesPerS
+			if bl.tokens > bl.burstBytes {
+				bl.tokens = bl.burstBytes
+			}
 		}
-		if bl.tokens >= float64(n) {
-			bl.tokens -= float64(n)
+		sleptWall = 0
+		if bl.tokens >= float64(step) {
+			bl.tokens -= float64(step)
+			remaining -= step
 			bl.mu.Unlock()
-			return nil
+			continue
 		}
-		deficit := float64(n) - bl.tokens
+		deficit := float64(step) - bl.tokens
 		waitDur := time.Duration((deficit / bl.bytesPerS) * float64(time.Second))
 		if waitDur < time.Millisecond {
 			waitDur = time.Millisecond
 		}
 		bl.mu.Unlock()
 
+		waitStart := time.Now()
 		timer := time.NewTimer(waitDur)
 		select {
 		case <-timer.C:
+			sleptWall = time.Since(waitStart)
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
 		}
 	}
+	return nil
 }
 
 type rateLimitedReader struct {
