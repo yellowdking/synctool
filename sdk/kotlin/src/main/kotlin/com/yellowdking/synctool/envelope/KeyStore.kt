@@ -13,6 +13,7 @@ import kotlinx.serialization.Serializable
 
 const val DEFAULT_SEEN_MSG_RETENTION_DAYS: Long = 30L
 const val DEFAULT_SEEN_MSG_MIN_ENTRIES: Int = 4096
+const val DEFAULT_SEEN_MSG_MAX_ENTRIES: Int = 65_536
 
 @Serializable
 data class DeviceCard(
@@ -300,17 +301,28 @@ class MemoryKeyStore(initialSeed: ByteArray? = null) : KeyStore {
         if (seenMsgs.size > DEFAULT_SEEN_MSG_MIN_ENTRIES) {
             val nowSec = System.currentTimeMillis() / 1000L
             val cutoff = nowSec - DEFAULT_SEEN_MSG_RETENTION_DAYS * 86_400L
-            val sorted = seenMsgs.values.sortedBy { it.seenAt }
+            val sorted = seenMsgs.values.sortedWith(
+                compareBy<SeenMsgEntry>({ it.seenAt }, { it.createdAt }, { it.msgId })
+            )
             for (entry in sorted) {
-                if (seenMsgs.size <= DEFAULT_SEEN_MSG_MIN_ENTRIES) break
-                if (entry.seenAt < cutoff) {
+                val needCapEvict = seenMsgs.size > DEFAULT_SEEN_MSG_MAX_ENTRIES
+                if (!needCapEvict && seenMsgs.size <= DEFAULT_SEEN_MSG_MIN_ENTRIES) break
+                if (needCapEvict || entry.seenAt < cutoff) {
                     seenMsgs.remove(entry.msgId)
                     if (entry.createdAt > replayWatermarkTs) {
                         replayWatermarkTs = entry.createdAt
                     }
+                } else {
+                    break
                 }
             }
         }
+    }
+
+    fun zero() {
+        KeysAndAuth.zeroBytes(masterSeed, localMetaKey)
+        masterSeed = null
+        localMetaKey = null
     }
 
     override suspend fun getReplayWatermark(): Long = mutex.withLock { replayWatermarkTs }
