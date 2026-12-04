@@ -151,6 +151,7 @@ func TestE2E_SelfHealing_NanoMemoryRestart_FromEnv_SendText_And_SafeSave(t *test
 	if err != nil {
 		t.Fatalf("client.New(bob): %v", err)
 	}
+	defer bob.Close()
 
 	_, bobCardOfAlice := pairTwoClients(t, ctx, alice, bob, synccrypto.ModeQROOB)
 	if len(bobCardOfAlice.InboundTokenHash) != 64 {
@@ -327,6 +328,7 @@ func TestE2E_SecurityHardening_Redirect_Headers_Overflow_XFF_SlowWatch_And_Versi
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
 		},
 	}
+	defer rawTLSClient.CloseIdleConnections()
 	doRawSigned := func(path string, tsStr string, extraHeaders map[string]string) *http.Response {
 		nonce, _ := synccrypto.GenerateNonceHex()
 		dep := extraHeaders[synccrypto.HeaderDepositToken]
@@ -388,6 +390,7 @@ func TestE2E_SecurityHardening_Redirect_Headers_Overflow_XFF_SlowWatch_And_Versi
 		}
 	})
 	plainCli := &http.Client{}
+	defer plainCli.CloseIdleConnections()
 	for i := 0; i < 12; i++ {
 		req, _ := http.NewRequest(http.MethodGet, rrProxy.Origin+"/v1/ping", nil)
 		// Internal client 10.1.2.3 via proxy 127.0.0.1 trying to frame victim 198.51.100.88 via CF-Connecting-IP:
