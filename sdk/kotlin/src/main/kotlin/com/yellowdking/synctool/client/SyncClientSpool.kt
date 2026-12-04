@@ -1,38 +1,27 @@
 package com.yellowdking.synctool.client
 
+import com.yellowdking.synctool.crypto.CryptoException
 import com.yellowdking.synctool.crypto.KeysAndAuth
-import com.yellowdking.synctool.crypto.StreamCipher
+import com.yellowdking.synctool.crypto.SealedHeader
 import com.yellowdking.synctool.envelope.CachedManifestEntry
 import com.yellowdking.synctool.envelope.DeviceCard
 import com.yellowdking.synctool.envelope.ErrorCode
 import com.yellowdking.synctool.envelope.Manifest
 import com.yellowdking.synctool.envelope.ManifestCodec
-import com.yellowdking.synctool.envelope.PartLayout
-import com.yellowdking.synctool.envelope.ReceivedBlob
+import com.yellowdking.synctool.envelope.ParcelInput
 import com.yellowdking.synctool.envelope.ReceivedParcel
 import com.yellowdking.synctool.envelope.SyncError
-import com.yellowdking.synctool.envelope.TransferCheckpoint
 import com.yellowdking.synctool.envelope.TransferEvent
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.OutputStream
-import java.io.RandomAccessFile
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.LinkOption
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
-private const val WATCH_DEDUP_FIFO_CAP: Int = 4096
-
-// --- Mode B 0-RTT Spool Upload & Chunk Helpers ---
+// --- Mode B 0-RTT Spool Upload, Mailbox Sync, Inbox, Fetch, Ack & Revoke ---
 
 internal suspend fun SyncClient.abortUncommittedSpoolBestEffort(itemId: String, uploadToken: String) {
     if (itemId.isEmpty() || uploadToken.isEmpty()) return
@@ -101,17 +90,184 @@ internal suspend fun SyncClient.streamSpoolChunk(
     txIdx: Int,
     onSlice: (ByteArray, Int) -> Unit,
 ): Long {
-    val resp = transport.openSignedStream(
+    return transport.withSignedStream(
         method = "GET",
         pathAndQuery = "/v1/spool/$itemId/parts/$partId/chunks/$txIdx",
         opts = mailboxAuthOpts(st),
-    )
-    return drainResponseStream(resp, onSlice)
+    ) { resp ->
+        drainResponseStream(resp, onSlice)
+    }
 }
 
-// --- Mode B Mailbox Sync, Two-Phase Inbox, Fetch, Ack & Watch ---
+internal suspend fun SyncClient.sendToPeerInternal(
+    st: SyncClient.InitializedState,
+    targetDeviceId: String,
+    parcel: ParcelInput,
+    options: SendOptions,
+): SendResult {
+    val mode = options.deliveryMode.ifEmpty { DeliveryMode.AUTO }
+    if (mode != DeliveryMode.AUTO && mode != DeliveryMode.SPOOL && mode != DeliveryMode.PIPE) {
+        throw SyncError(ErrorCode.ERR_BAD_REQUEST, rawMessage = "invalid deliveryMode: $mode")
+    }
 
-internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedState): Boolean {
+    val card = keyStore.getDevice(targetDeviceId)
+    if (card == null || card.revoked) {
+        throw SyncError(ErrorCode.ERR_DEVICE_UNTRUSTED, rawMessage = "target device is untrusted or revoked")
+    }
+    val kemPk = try {
+        KeysAndAuth.b64uDecode(card.kemPk)
+    } catch (_: Exception) {
+        throw SyncError(ErrorCode.ERR_CRYPTO_SIGNATURE_INVALID, rawMessage = "invalid target kem_pk")
+    }
+    if (kemPk.size != 32) {
+        throw SyncError(ErrorCode.ERR_CRYPTO_SIGNATURE_INVALID, rawMessage = "invalid target kem_pk length")
+    }
+    val recipIdRaw = try {
+        KeysAndAuth.fromHex(card.deviceId)
+    } catch (_: Exception) {
+        throw SyncError(ErrorCode.ERR_DEVICE_UNTRUSTED, rawMessage = "invalid target device_id")
+    }
+    if (recipIdRaw.size != 16) {
+        throw SyncError(ErrorCode.ERR_DEVICE_UNTRUSTED, rawMessage = "invalid target device_id length")
+    }
+
+    val caps = capabilities()
+    val blocksPerChunk = caps.streaming.blocksPerChunk.takeIf { it > 0 } ?: 16
+    val prep = prepareParcel(st, parcel, blocksPerChunk)
+    try {
+        val (ephSk, _) = KeysAndAuth.generateEphemeralX25519()
+        val sealed = try {
+            SealedHeader.seal0RttHeaderDeterministic(
+                senderKeys = st.deviceKeys,
+                ephemeralSk32 = ephSk,
+                msgIdRaw16 = prep.msgIdRaw,
+                recipientIdRaw16 = recipIdRaw,
+                recipientKemPub32 = kemPk,
+                createdAt = prep.createdAt,
+                manifestSha256 = prep.manifestSha256,
+            )
+        } catch (e: CryptoException) {
+            throw SyncError(ErrorCode.ERR_CRYPTO_HANDSHAKE_FAILED, rawMessage = "seal 0-RTT header", rawCause = e)
+        } finally {
+            KeysAndAuth.zeroBytes(ephSk)
+        }
+
+        try {
+            val sealedB64 = KeysAndAuth.b64uEncode(sealed.sealedHeader)
+            if (mode == DeliveryMode.PIPE) {
+                return sendDirectViaPipe(
+                    prep = prep,
+                    sealedB64 = sealedB64,
+                    p0Key = sealed.part0Key,
+                    p0Np = sealed.part0NoncePrefix,
+                    blocksPerChunk = blocksPerChunk,
+                    options = options,
+                )
+            }
+
+            if (!caps.spool.enabled) {
+                throw SyncError(
+                    code = ErrorCode.ERR_SPOOL_DISABLED,
+                    retryable = false,
+                    httpStatus = 403,
+                    rawMessage = "relay spool is disabled (--spool=off); use pipe mode",
+                    rawDetails = mapOf("suggest_mode" to JsonPrimitive("pipe")),
+                )
+            }
+            if (card.mailboxId.isEmpty() || card.outboundDepositToken.isEmpty()) {
+                throw SyncError(
+                    code = ErrorCode.ERR_SPOOL_DISABLED,
+                    retryable = false,
+                    httpStatus = 403,
+                    rawMessage = "peer device was paired without mailbox; use pipe mode",
+                    rawDetails = mapOf("suggest_mode" to JsonPrimitive("pipe")),
+                )
+            }
+            if (caps.spool.maxItemBytes > 0L && prep.totalEnc > caps.spool.maxItemBytes) {
+                throw SyncError(
+                    code = ErrorCode.ERR_OFFLINE_QUOTA_EXCEEDED,
+                    retryable = false,
+                    httpStatus = 413,
+                    rawMessage = "parcel exceeds relay spool max_item_bytes",
+                    rawDetails = mapOf(
+                        "scope" to JsonPrimitive("item"),
+                        "max_item_bytes" to JsonPrimitive(caps.spool.maxItemBytes),
+                        "total_bytes" to JsonPrimitive(prep.totalEnc),
+                        "suggest_mode" to JsonPrimitive("pipe"),
+                    ),
+                )
+            }
+
+            val initReqBytes = ManifestCodec.json.encodeToString(
+                SpoolInitReq.serializer(),
+                SpoolInitReq(
+                    mailboxId = card.mailboxId,
+                    declaredTotalBytes = prep.totalEnc,
+                    ttlSec = options.ttlSec,
+                    sealedHeader = sealedB64,
+                    parts = prep.parts,
+                ),
+            ).toByteArray(StandardCharsets.UTF_8)
+
+            val initResp = transport.doControl(
+                method = "POST",
+                pathAndQuery = "/v1/spool/init",
+                jsonBodyBytes = initReqBytes,
+                opts = RequestAuthOptions(depositToken = card.outboundDepositToken),
+            )
+            val initOut = ManifestCodec.json.decodeFromString(
+                SpoolInitResp.serializer(),
+                String(initResp.body, StandardCharsets.UTF_8),
+            )
+
+            var committed = false
+            try {
+                uploadAllSpoolParts(
+                    itemId = initOut.itemId,
+                    uploadToken = initOut.uploadToken,
+                    prep = prep,
+                    p0Key = sealed.part0Key,
+                    p0Np = sealed.part0NoncePrefix,
+                    blocksPerChunk = blocksPerChunk,
+                    onProgress = options.onProgress,
+                )
+
+                val commitResp = transport.doControl(
+                    method = "POST",
+                    pathAndQuery = "/v1/spool/${initOut.itemId}/commit",
+                    jsonBodyBytes = "{}".toByteArray(StandardCharsets.UTF_8),
+                    opts = RequestAuthOptions(uploadToken = initOut.uploadToken),
+                )
+                committed = true
+                val commitOut = runCatching {
+                    ManifestCodec.json.decodeFromString(
+                        SpoolCommitResp.serializer(),
+                        String(commitResp.body, StandardCharsets.UTF_8),
+                    )
+                }.getOrNull()
+                val finalExp = commitOut?.expiresAt?.takeIf { it > 0L } ?: initOut.expiresAt
+
+                return SendResult(
+                    mode = DeliveryMode.SPOOL,
+                    msgId = prep.msgId,
+                    itemId = initOut.itemId,
+                    totalBytes = prep.totalEnc,
+                    expiresAt = finalExp,
+                )
+            } finally {
+                if (!committed) {
+                    abortUncommittedSpoolBestEffort(initOut.itemId, initOut.uploadToken)
+                }
+            }
+        } finally {
+            KeysAndAuth.zeroBytes(sealed.part0Key, sealed.part0NoncePrefix)
+        }
+    } finally {
+        prep.zero()
+    }
+}
+
+internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedState): MailboxRegisterResponse {
     val allCards = keyStore.listAllDevices()
     val specs = ArrayList<MailboxDepositTokenSpec>(minOf(allCards.size, 16))
     val seenTok = HashSet<String>()
@@ -119,7 +275,6 @@ internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedSt
 
     for (rawCard in allCards) {
         var card = rawCard
-        // ST-Opt-8: Backfill missing relayId on legacy/synthetic DeviceCards.
         if (card.relayId.isEmpty()) {
             val backfilled = if (card.relayOrigin.isNotEmpty()) {
                 runCatching { KeysAndAuth.canonicalRelayOrigin(card.relayOrigin) }.getOrNull()?.let { canon ->
@@ -140,7 +295,7 @@ internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedSt
             }
             continue
         }
-        if (card.pendingTokenDelete || card.inboundTokenId.isEmpty() || card.inboundTokenHash.length != 64) continue
+        if (specs.size >= 16 || card.pendingTokenDelete || card.inboundTokenId.isEmpty() || card.inboundTokenHash.length != 64) continue
         if (!seenTok.add(card.inboundTokenId)) continue
         specs.add(
             MailboxDepositTokenSpec(
@@ -148,7 +303,6 @@ internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedSt
                 tokenHashHex = card.inboundTokenHash.lowercase(),
             )
         )
-        if (specs.size >= 16) break
     }
 
     val reqBytes = ManifestCodec.json.encodeToString(
@@ -168,7 +322,11 @@ internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedSt
         )
     } catch (se: SyncError) {
         if (se.code == ErrorCode.ERR_SPOOL_DISABLED) {
-            return false
+            return MailboxRegisterResponse(
+                mailboxId = st.mailboxKeys.mailboxId,
+                registered = false,
+                depositTokenCount = 0,
+            )
         }
         throw se
     }
@@ -229,7 +387,16 @@ internal suspend fun SyncClient.syncMailboxInternal(st: SyncClient.InitializedSt
         }
     }
 
-    return true
+    return regOut ?: MailboxRegisterResponse(
+        mailboxId = st.mailboxKeys.mailboxId,
+        registered = true,
+        depositTokenCount = specs.size,
+    )
+}
+
+internal fun isMailboxNotFoundError(se: SyncError): Boolean {
+    if (se.code != ErrorCode.ERR_NOT_FOUND) return false
+    return (se.details?.get("scope") as? JsonPrimitive)?.contentOrNull == "mailbox"
 }
 
 internal suspend fun SyncClient.listRawInboxItems(st: SyncClient.InitializedState): List<InboxItemMeta> {
@@ -238,7 +405,7 @@ internal suspend fun SyncClient.listRawInboxItems(st: SyncClient.InitializedStat
     val resp = try {
         transport.doControl("GET", path, opts = opts)
     } catch (se: SyncError) {
-        if (se.code == ErrorCode.ERR_NOT_FOUND && runCatching { syncMailboxInternal(st) }.getOrDefault(false)) {
+        if (isMailboxNotFoundError(se) && runCatching { syncMailboxInternal(st).registered }.getOrDefault(false)) {
             transport.doControl("GET", path, opts = opts)
         } else {
             throw se
@@ -252,6 +419,103 @@ internal suspend fun SyncClient.listRawInboxItems(st: SyncClient.InitializedStat
     } catch (e: Exception) {
         throw SyncError(ErrorCode.ERR_BAD_REQUEST, httpStatus = resp.statusCode, rawMessage = "decode mailbox items", rawCause = e)
     }
+}
+
+internal suspend fun SyncClient.listInboxInternal(
+    st: SyncClient.InitializedState,
+    filterAppId: String?,
+): List<InboxPreview> {
+    val items = try {
+        listRawInboxItems(st)
+    } catch (se: SyncError) {
+        if (se.code == ErrorCode.ERR_SPOOL_DISABLED) {
+            return emptyList()
+        }
+        throw se
+    }
+    val activeIds = items.mapTo(HashSet(items.size)) { it.itemId }
+    keyStore.pruneCachedManifests(activeIds)
+
+    val previews = ArrayList<InboxPreview>(items.size)
+    for (it in items) {
+        val hdrBytes = try {
+            KeysAndAuth.b64uDecode(it.sealedHeader)
+        } catch (_: Exception) {
+            keyStore.deleteCachedManifest(it.itemId)
+            continue
+        }
+        val opened = try {
+            openAndVerifySealedHeader(st, hdrBytes)
+        } catch (_: SyncError) {
+            keyStore.deleteCachedManifest(it.itemId)
+            continue
+        }
+
+        try {
+            val wantManifestShaHex = KeysAndAuth.toLowerHex(opened.manifestSha256)
+            val cached = keyStore.getCachedManifest(it.itemId)
+            if (cached != null) {
+                if (cached.manifest.msgId == opened.msgId && cached.manifestSha256 == wantManifestShaHex) {
+                    if (filterAppId.isNullOrEmpty() || cached.manifest.appId == filterAppId) {
+                        previews.add(
+                            InboxPreview(
+                                itemId = it.itemId,
+                                createdAt = it.createdAt,
+                                expiresAt = it.expiresAt,
+                                totalBytes = it.totalBytes,
+                                cached = true,
+                                manifest = cached.manifest,
+                            )
+                        )
+                    }
+                    continue
+                } else {
+                    keyStore.deleteCachedManifest(it.itemId)
+                }
+            }
+
+            val p0Layout = it.parts.firstOrNull { p -> p.partId == 0 } ?: continue
+            val (manifest, manifestSha) = try {
+                pullAndVerifyManifest(
+                    msgIdRaw16 = opened.msgIdRaw,
+                    msgIdHex = opened.msgId,
+                    p0Key32 = opened.part0Key,
+                    p0Np7 = opened.part0NoncePrefix,
+                    p0Layout = p0Layout,
+                    opened = opened,
+                    fetchChunk = { txIdx -> getSpoolChunkBytes(st, it.itemId, 0, txIdx) },
+                )
+            } catch (_: SyncError) {
+                continue
+            }
+
+            keyStore.putCachedManifest(
+                CachedManifestEntry(
+                    itemId = it.itemId,
+                    cachedAt = System.currentTimeMillis() / 1000L,
+                    expiresAt = it.expiresAt,
+                    manifestSha256 = KeysAndAuth.toLowerHex(manifestSha),
+                    manifest = manifest,
+                )
+            )
+
+            if (filterAppId.isNullOrEmpty() || manifest.appId == filterAppId) {
+                previews.add(
+                    InboxPreview(
+                        itemId = it.itemId,
+                        createdAt = it.createdAt,
+                        expiresAt = it.expiresAt,
+                        totalBytes = it.totalBytes,
+                        cached = false,
+                        manifest = manifest,
+                    )
+                )
+            }
+        } finally {
+            opened.zero()
+        }
+    }
+    return previews
 }
 
 internal suspend fun SyncClient.fetchParcelInternal(
@@ -276,9 +540,19 @@ internal suspend fun SyncClient.fetchParcelInternal(
         keyStore.deleteCachedManifest(itemId)
         throw se
     }
-    claimInFlightMsgId(opened.msgId)
 
+    var claimed = false
     try {
+        claimInFlightMsgId(opened.msgId)
+        claimed = true
+        if (keyStore.hasSeenMsgId(opened.msgId)) {
+            throw SyncError(
+                code = ErrorCode.ERR_MSG_REPLAY_DETECTED,
+                rawMessage = "msg_id already processed (replay rejected)",
+                rawDetails = mapOf("msg_id" to JsonPrimitive(opened.msgId)),
+            )
+        }
+
         val partMap = target.parts.associateBy { it.partId }
         if (target.parts.size != partMap.size) {
             throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "duplicate part_id in spool item parts")
@@ -361,7 +635,7 @@ internal suspend fun SyncClient.fetchParcelInternal(
         }
         return parcel
     } finally {
-        releaseInFlightMsgId(opened.msgId)
+        if (claimed) releaseInFlightMsgId(opened.msgId)
         opened.zero()
     }
 }
@@ -381,384 +655,25 @@ internal suspend fun SyncClient.ackItemInternal(st: SyncClient.InitializedState,
             opts = mailboxAuthOpts(st),
         )
     } catch (se: SyncError) {
-        // Retry against already-burned item returns 404 ERR_NOT_FOUND, which SDK treats idempotently as burned
         if (se.code != ErrorCode.ERR_NOT_FOUND) {
             throw se
         }
     }
 }
 
-internal suspend fun SyncClient.watchInboxInternal(
-    initialSinceTs: Long?,
-    onEvent: suspend (InboxWatchEvent) -> Unit,
-) {
-    val st = ensureInitialized()
-    var sinceTs = initialSinceTs?.coerceAtLeast(0L)
-        ?: ((System.currentTimeMillis() / 1000L) - 1L).coerceAtLeast(0L)
-    val seenItems = LinkedHashSet<String>()
-    var usePoll = false
-    var pollCyclesSinceSse = 0
-    var healed404 = false
-    var backoffMs = 250L
+internal suspend fun SyncClient.revokeDeviceInternal(st: SyncClient.InitializedState, deviceId: String) {
+    val card = keyStore.getDevice(deviceId)
+        ?: throw SyncError(ErrorCode.ERR_DEVICE_UNTRUSTED, rawMessage = "device not found in keystore")
 
-    fun recordAndCheckDup(itemId: String): Boolean {
-        if (itemId.isEmpty()) return false
-        if (seenItems.contains(itemId)) return true
-        if (seenItems.size >= WATCH_DEDUP_FIFO_CAP) {
-            val eldest = seenItems.iterator().next()
-            seenItems.remove(eldest)
-        }
-        seenItems.add(itemId)
-        return false
+    val hasToken = card.inboundTokenId.isNotEmpty()
+    if (!card.revoked || (hasToken && !card.pendingTokenDelete)) {
+        keyStore.putDevice(card.copy(revoked = true, pendingTokenDelete = hasToken))
+    }
+    if (hasToken) {
+        keyStore.addPendingTokenDelete(card.inboundTokenId)
+        deleteRelayDepositTokenStrict(st, card.inboundTokenId)
+        keyStore.removePendingTokenDelete(card.inboundTokenId)
     }
 
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        // Always query max(0, sinceTs - 1) across reconnect/poll boundaries so same-second commits are never dropped (`ST-P1-9`)
-        val querySince = (sinceTs - 1L).coerceAtLeast(0L)
-
-        if (!usePoll) {
-            val path = "/v1/mailboxes/${st.mailboxKeys.mailboxId}/events?mode=sse&since_ts=$querySince"
-            val streamStartMs = System.currentTimeMillis()
-            var gotReconnect = false
-            try {
-                val httpResp = transport.openSignedStream(
-                    method = "GET",
-                    pathAndQuery = path,
-                    opts = mailboxAuthOpts(st, acceptSse = true),
-                )
-                healed404 = false
-                backoffMs = 250L
-                transport.consumeSseStream(httpResp) { ev ->
-                    when (ev.event) {
-                        "new_item" -> {
-                            val item = runCatching {
-                                ManifestCodec.json.decodeFromString(InboxWatchEvent.serializer(), ev.data)
-                            }.getOrNull() ?: return@consumeSseStream
-                            if (item.createdAt > sinceTs) {
-                                sinceTs = item.createdAt
-                            }
-                            if (!recordAndCheckDup(item.itemId)) {
-                                onEvent(item)
-                            }
-                        }
-                        "reconnect" -> {
-                            gotReconnect = true
-                            throw StopSseException
-                        }
-                    }
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (se: SyncError) {
-                if (se.code == ErrorCode.ERR_NOT_FOUND && !healed404) {
-                    healed404 = true
-                    if (runCatching { syncMailboxInternal(st) }.getOrDefault(false)) {
-                        continue
-                    }
-                }
-                if (se.isAuthError || se.isSecurityAlert || se.isVersionMismatch ||
-                    se.code == ErrorCode.ERR_SPOOL_DISABLED || se.code == ErrorCode.ERR_NOT_FOUND
-                ) {
-                    throw se
-                }
-                usePoll = true
-                pollCyclesSinceSse = 0
-                delayWithRetryAfter(se, backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(5_000L)
-                continue
-            }
-
-            if (!gotReconnect && System.currentTimeMillis() - streamStartMs < 1_000L) {
-                usePoll = true
-                pollCyclesSinceSse = 0
-                delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(5_000L)
-            }
-            continue
-        }
-
-        // Long-Poll fallback (periodically re-attempts SSE every 6 cycles)
-        val pollPath = "/v1/mailboxes/${st.mailboxKeys.mailboxId}/events?mode=poll&wait_sec=20&since_ts=$querySince"
-        val resp = try {
-            transport.doControl("GET", pollPath, opts = mailboxAuthOpts(st))
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (se: SyncError) {
-            if (se.code == ErrorCode.ERR_NOT_FOUND && !healed404) {
-                healed404 = true
-                if (runCatching { syncMailboxInternal(st) }.getOrDefault(false)) {
-                    continue
-                }
-            }
-            if (se.isAuthError || se.isSecurityAlert || se.isVersionMismatch ||
-                se.code == ErrorCode.ERR_SPOOL_DISABLED || se.code == ErrorCode.ERR_NOT_FOUND
-            ) {
-                throw se
-            }
-            delayWithRetryAfter(se, backoffMs)
-            backoffMs = (backoffMs * 2).coerceAtMost(5_000L)
-            continue
-        }
-
-        healed404 = false
-        backoffMs = 250L
-        val out = try {
-            ManifestCodec.json.decodeFromString(
-                MailboxPollResp.serializer(),
-                String(resp.body, StandardCharsets.UTF_8),
-            )
-        } catch (e: Exception) {
-            throw SyncError(ErrorCode.ERR_BAD_REQUEST, httpStatus = resp.statusCode, rawMessage = "decode mailbox poll", rawCause = e)
-        }
-        for (item in out.items) {
-            if (item.createdAt > sinceTs) sinceTs = item.createdAt
-            if (!recordAndCheckDup(item.itemId)) {
-                onEvent(item)
-            }
-        }
-        if (out.serverTs > sinceTs) {
-            sinceTs = out.serverTs
-        }
-        pollCyclesSinceSse++
-        if (pollCyclesSinceSse >= 6) {
-            usePoll = false
-            pollCyclesSinceSse = 0
-        }
-    }
-}
-
-// --- Streaming Blob Verification & Resumable Checkpoints (`ST-P0-2` Hardened) ---
-
-internal suspend fun SyncClient.pullAndVerifyBlobs(
-    st: SyncClient.InitializedState,
-    itemId: String,
-    expiresAt: Long,
-    msgIdRaw16: ByteArray,
-    manifest: Manifest,
-    partMap: Map<Int, PartLayout>,
-    totalBytes: Long,
-    initialDoneBytes: Long,
-    mode: String,
-    streamChunkToSink: suspend (partId: Int, txIdx: Int, onSlice: (ByteArray, Int) -> Unit) -> Long,
-    onProgress: ((TransferEvent) -> Unit)?,
-): List<ReceivedBlob> {
-    // STRICT `ST-P0-2` Upfront Part-Set & Signed `blob.size` Layout Validation BEFORE creating temp dirs or downloading any blob!
-    if (partMap.size != 1 + manifest.blobs.size || !partMap.containsKey(0)) {
-        throw SyncError(
-            code = ErrorCode.ERR_MANIFEST_INVALID,
-            rawMessage = "part layout count (${partMap.size}) does not match 1 + manifest.blobs.size (${1 + manifest.blobs.size})",
-        )
-    }
-    if (manifest.blobs.isEmpty()) return emptyList()
-
-    val seenBlobPartIds = HashSet<Int>(manifest.blobs.size)
-    for (blob in manifest.blobs) {
-        if (blob.partId <= 0 || !seenBlobPartIds.add(blob.partId)) {
-            throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "invalid or duplicate blob part_id=${blob.partId}")
-        }
-        val layout = partMap[blob.partId]
-            ?: throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "missing part layout for part_id=${blob.partId}")
-        val wantEnc = StreamCipher.encryptedPartSize(blob.size)
-        val totalBlocks = StreamCipher.totalBlocks(blob.size)
-        if (layout.totalBytes != wantEnc || layout.chunkCount < 1 || layout.chunkCount.toLong() > totalBlocks.toLong()) {
-            throw SyncError(
-                code = ErrorCode.ERR_MANIFEST_INVALID,
-                rawMessage = "part_id=${blob.partId} layout (bytes=${layout.totalBytes}, chunks=${layout.chunkCount}) mismatches signed blob size (${blob.size} -> enc=$wantEnc, blocks=$totalBlocks)",
-            )
-        }
-    }
-
-    ensureSafeRealDir(st.tempDir)
-    val msgDir = File(st.tempDir, manifest.msgId)
-    ensureSafeRealDir(msgDir)
-    trackMsgDir(msgDir)
-
-    var doneBytes = initialDoneBytes
-    val startedAtNs = System.nanoTime()
-    val out = ArrayList<ReceivedBlob>(manifest.blobs.size)
-
-    for (blob in manifest.blobs) {
-        currentCoroutineContext().ensureActive()
-        val layout = partMap.getValue(blob.partId)
-        val wantEnc = StreamCipher.encryptedPartSize(blob.size)
-        val totalBlocks = StreamCipher.totalBlocks(blob.size)
-
-        val partFile = File(msgDir, "part_${blob.partId}.part")
-        val verifiedFile = File(msgDir, "part_${blob.partId}.verified")
-
-        // Skip re-downloading already-verified blobs on multi-part resume (`ST-P1-13`)
-        if (mode == DeliveryMode.SPOOL && withContext(Dispatchers.IO) { verifyExistingFileSha256(verifiedFile, blob.size, blob.sha256) }) {
-            doneBytes += wantEnc
-            out.add(
-                ReceivedBlob(
-                    descriptor = blob,
-                    safeFile = verifiedFile,
-                    safeName = ManifestCodec.sanitizeFilename(blob.name),
-                )
-            )
-            continue
-        }
-
-        val rawKey = try {
-            KeysAndAuth.b64uDecode(blob.key)
-        } catch (_: Exception) {
-            msgDir.deleteRecursively()
-            throw SyncError(ErrorCode.ERR_MANIFEST_INVALID, rawMessage = "invalid blob key")
-        }
-        val (encKey, np) = try {
-            StreamCipher.deriveBlobPartKeys(msgIdRaw16, blob.partId, rawKey)
-        } finally {
-            KeysAndAuth.zeroBytes(rawKey)
-        }
-        val sc = StreamCipher(encKey, np, msgIdRaw16, blob.partId)
-        KeysAndAuth.zeroBytes(encKey, np)
-
-        try {
-            if (Files.exists(partFile.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                (!Files.isRegularFile(partFile.toPath(), LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(partFile.toPath()))
-            ) {
-                msgDir.deleteRecursively()
-                throw SyncError(ErrorCode.ERR_STORAGE_IO, rawMessage = "refusing non-regular temp part file")
-            }
-
-            var startTx = 0
-            var initialBlkIdx = 0u
-            var resumed = false
-            if (mode == DeliveryMode.SPOOL) {
-                val cp = keyStore.getCheckpoint("recv", manifest.msgId, blob.partId)
-                // Require strictly `nextTxIdx < layout.chunkCount` (`#378` P2-4)
-                if (cp != null && cp.nextTxIdx in 1 until layout.chunkCount && cp.nextBlockIdx > 0L) {
-                    val expectedPartialPlaintext = cp.nextBlockIdx * StreamCipher.CHUNK_PLAINTEXT_MAX.toLong()
-                    if (partFile.exists() && partFile.isFile && partFile.length() == expectedPartialPlaintext) {
-                        startTx = cp.nextTxIdx
-                        initialBlkIdx = cp.nextBlockIdx.toUInt()
-                        resumed = true
-                    }
-                }
-            }
-
-            var partDone = if (resumed) initialBlkIdx.toLong() * StreamCipher.CHUNK_CIPHERTEXT_MAX.toLong() else 0L
-            if (resumed) {
-                doneBytes += partDone
-            }
-
-            var sawFinal = false
-            withContext(Dispatchers.IO) {
-                RandomAccessFile(partFile, "rw").use { raf ->
-                    if (resumed) {
-                        raf.seek(raf.length())
-                    } else {
-                        raf.setLength(0L)
-                    }
-                    val fileSink = object : OutputStream() {
-                        override fun write(b: Int) = raf.write(b)
-                        override fun write(b: ByteArray, off: Int, len: Int) = raf.write(b, off, len)
-                    }
-                    val dec = RollingBlockDecryptor(sc, totalBlocks, initialBlkIdx, fileSink)
-
-                    for (tx in startTx until layout.chunkCount) {
-                        dec.ensureNotFinalBeforeChunk()
-                        var chunkBytesSeen = 0L
-                        try {
-                            streamChunkToSink(blob.partId, tx) { slice, len ->
-                                chunkBytesSeen += len.toLong()
-                                if (partDone + chunkBytesSeen > wantEnc) {
-                                    throw SyncError(
-                                        code = ErrorCode.ERR_MANIFEST_INVALID,
-                                        rawMessage = "part_id=${blob.partId} ciphertext stream exceeded signed EncryptedPartSize ($wantEnc)",
-                                    )
-                                }
-                                dec.feedSlice(slice, len)
-                            }
-                        } catch (se: SyncError) {
-                            if (se.isSecurityAlert || se.code == ErrorCode.ERR_MANIFEST_INVALID) {
-                                throw se
-                            }
-                            if (mode == DeliveryMode.SPOOL && tx > 0) {
-                                throw SyncError(
-                                    code = ErrorCode.ERR_INTERRUPTED_RESUMABLE,
-                                    retryable = true,
-                                    rawMessage = "blob download interrupted with checkpoint saved",
-                                    rawCause = se,
-                                )
-                            }
-                            throw se
-                        }
-
-                        if (chunkBytesSeen == 0L) {
-                            throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "empty transport chunk")
-                        }
-                        dec.finishTransportChunk()
-
-                        partDone += chunkBytesSeen
-                        doneBytes += chunkBytesSeen
-
-                        if (mode == DeliveryMode.SPOOL && tx + 1 < layout.chunkCount) {
-                            keyStore.putCheckpoint(
-                                TransferCheckpoint(
-                                    direction = "recv", msgId = manifest.msgId, itemId = itemId,
-                                    partId = blob.partId, nextTxIdx = tx + 1, nextBlockIdx = dec.blkIdx.toLong(),
-                                    expiresAt = expiresAt,
-                                )
-                            )
-                        }
-
-                        if (onProgress != null) {
-                            val elapsedSec = ((System.nanoTime() - startedAtNs) / 1_000_000_000.0).coerceAtLeast(0.001)
-                            val bps = (doneBytes / elapsedSec).toLong()
-                            onProgress(
-                                TransferEvent(
-                                    stage = "transferring", direction = "recv", mode = mode, msgId = manifest.msgId,
-                                    partId = blob.partId, partsTotal = partMap.size, bytesDone = doneBytes,
-                                    bytesTotal = totalBytes, partBytesDone = partDone, partBytesTotal = layout.totalBytes,
-                                    speedBps = bps, resumed = resumed,
-                                )
-                            )
-                        }
-                    }
-
-                    sawFinal = dec.sawFinal
-                    raf.fd.sync()
-                }
-            }
-
-            if (!sawFinal || partDone != wantEnc) {
-                msgDir.deleteRecursively()
-                keyStore.deleteCheckpoint("recv", manifest.msgId, blob.partId)
-                throw SyncError(ErrorCode.ERR_STREAM_TRUNCATED, rawMessage = "blob stream missing authenticated final block")
-            }
-
-            val shaMatches = withContext(Dispatchers.IO) {
-                verifyExistingFileSha256(partFile, blob.size, blob.sha256)
-            }
-            if (!shaMatches) {
-                msgDir.deleteRecursively()
-                keyStore.deleteCheckpoint("recv", manifest.msgId, blob.partId)
-                throw SyncError(ErrorCode.ERR_HASH_MISMATCH, rawMessage = "part_id=${blob.partId} size/sha256 mismatch")
-            }
-
-            keyStore.deleteCheckpoint("recv", manifest.msgId, blob.partId)
-            withContext(Dispatchers.IO) {
-                atomicMoveWithRetry(partFile, verifiedFile)
-            }
-
-            out.add(
-                ReceivedBlob(
-                    descriptor = blob,
-                    safeFile = verifiedFile,
-                    safeName = ManifestCodec.sanitizeFilename(blob.name),
-                )
-            )
-        } catch (se: SyncError) {
-            if (se.code != ErrorCode.ERR_INTERRUPTED_RESUMABLE && !se.retryable) {
-                runCatching { msgDir.deleteRecursively() }
-                keyStore.deleteCheckpoint("recv", manifest.msgId, blob.partId)
-            }
-            throw se
-        } finally {
-            sc.zero()
-        }
-    }
-    return out
+    keyStore.deleteDevice(card.deviceId)
 }
