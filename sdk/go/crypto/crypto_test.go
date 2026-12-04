@@ -95,3 +95,9 @@ func TestGenerateRoomIDRandom(t *testing.T) {
 		t.Fatal("two random 40-bit room IDs unexpectedly collided")
 	}
 }
+
+func TestSignMailboxRequestInvalidKeyNoPanic(t *testing.T) {
+	if sig := SignMailboxRequest(nil, "GET", "/v1/ping", "mb1", "1700000000", "00", BodyBindingControl(nil)); sig != "" {
+		t.Fatalf("expected empty signature for invalid key, got %q", sig)
+	}
+}
