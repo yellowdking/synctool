@@ -114,6 +114,8 @@ type fileKeyStoreState struct {
 	Relays              map[string]RelayProfile        `json:"relays"`
 	Devices             map[string]DeviceCard          `json:"devices"`
 	SeenMsgs            map[string]SeenMsgEntry        `json:"seen_msgs"`
+	MinSeenAtCache      int64                          `json:"-"`
+	HasMinSeenAt        bool                           `json:"-"`
 	ManifestCache       map[string]CachedManifestEntry `json:"-"`
 	Checkpoints         map[string]TransferCheckpoint  `json:"checkpoints"`
 }
