@@ -256,6 +256,13 @@ func (b ReceivedBlob) SaveToDir(outDir string) (string, error) {
 		candName := safeName
 		if i > 0 {
 			candName = truncateUTF8Safe(fmt.Sprintf("%s_%d%s", stem, i, ext), maxSafeFilenameBytes)
+			candStem := candName
+			if dot := strings.IndexByte(candName, '.'); dot >= 0 {
+				candStem = candName[:dot]
+			}
+			if isWindowsReservedDeviceStem(candStem) {
+				candName = truncateUTF8Safe("_"+candName, maxSafeFilenameBytes)
+			}
 		}
 		cand := filepath.Join(cleanOut, candName)
 		absCand, absErr := filepath.Abs(cand)
