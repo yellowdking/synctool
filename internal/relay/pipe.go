@@ -317,27 +317,41 @@ func (ph *PipeHub) streamBridge(roomCtx context.Context, sender *pipeSender, rec
 		_ = recv.rc.SetWriteDeadline(initWriteDL)
 	}
 	recv.w.WriteHeader(http.StatusOK)
+	if ferr := flushPipeReceiver(recv.rc, recv.w); ferr != nil {
+		if recv.rc != nil {
+			_ = recv.rc.SetWriteDeadline(time.Time{})
+		}
+		sender.done <- pipeCopyResult{bytes: 0, err: ferr}
+		return errors.New("pipe stream aborted after headers sent")
+	}
+
+	bridgeCtx, bridgeCancel := context.WithCancel(recv.ctx)
+	defer bridgeCancel()
 
 	var reader io.Reader = io.LimitReader(sender.body, sender.contentLen)
 	if ph.bw != nil {
-		reader = &rateLimitedReader{ctx: recv.ctx, r: reader, bl: ph.bw}
+		reader = &rateLimitedReader{ctx: bridgeCtx, r: reader, bl: ph.bw}
 	}
 
-	// Immediately unblock stalled Read/Write sockets if roomCtx cancels mid-chunk (e.g. SAS verify_failed).
+	// Immediately unblock stalled Read/Write sockets and bandwidth pacing if room or either peer cancels mid-chunk.
 	bridgeDone := make(chan struct{})
 	watchExited := make(chan struct{})
 	go func() {
 		defer close(watchExited)
 		select {
 		case <-roomCtx.Done():
-			abortNow := time.Now()
-			if sender.rc != nil {
-				_ = sender.rc.SetReadDeadline(abortNow)
-			}
-			if recv.rc != nil {
-				_ = recv.rc.SetWriteDeadline(abortNow)
-			}
+		case <-sender.ctx.Done():
+		case <-recv.ctx.Done():
 		case <-bridgeDone:
+			return
+		}
+		bridgeCancel()
+		abortNow := time.Now()
+		if sender.rc != nil {
+			_ = sender.rc.SetReadDeadline(abortNow)
+		}
+		if recv.rc != nil {
+			_ = recv.rc.SetWriteDeadline(abortNow)
 		}
 	}()
 
