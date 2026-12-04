@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -261,10 +262,11 @@ func TestFullRedactionDetailsCauseAndKeyStoreSealing(t *testing.T) {
 	if _, err := ks.LoadOrCreateMasterSeed(); err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now().Unix()
 	err = ks.PutCachedManifest(CachedManifestEntry{
 		ItemID:         "itm_test1",
-		CachedAt:       1764246000,
-		ExpiresAt:      1764249600,
+		CachedAt:       now,
+		ExpiresAt:      now + 3600,
 		ManifestSHA256: strings.Repeat("f", 64),
 		Manifest: Manifest{
 			EnvelopeVersion: 1,
@@ -294,5 +296,81 @@ func TestFullRedactionDetailsCauseAndKeyStoreSealing(t *testing.T) {
 	gotCached, err := ksReopen.GetCachedManifest("itm_test1")
 	if err != nil || gotCached == nil || gotCached.Manifest.InlinePayload["secret_note"] != "PLAINTEXT_MUST_NOT_APPEAR_ON_DISK" {
 		t.Fatalf("failed to decrypt sealed cached manifest on reopen: %+v err=%v", gotCached, err)
+	}
+}
+
+func TestKeyStoreManifestExpiryPruningAndSeenMsgCap(t *testing.T) {
+	ksDir := t.TempDir()
+	ks, err := NewFileKeyStore(ksDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.LoadOrCreateMasterSeed(); err != nil {
+		t.Fatal(err)
+	}
+	baseManifest := Manifest{
+		EnvelopeVersion: 1,
+		MsgID:           strings.Repeat("1", 32),
+		AppID:           "com.yellowdking.notes",
+		Schema:          "note.v1",
+		CreatedAt:       1764246000,
+		Sender:          SenderInfo{DeviceID: strings.Repeat("2", 32), Label: "Peer"},
+		Blobs:           []BlobDescriptor{},
+	}
+	// Insert an already-expired cache entry and a live one; writeDiskUnlocked must prune the expired one.
+	if err := ks.PutCachedManifest(CachedManifestEntry{
+		ItemID:    "itm_expired",
+		CachedAt:  1000,
+		ExpiresAt: 1001,
+		Manifest:  baseManifest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ks.PutCachedManifest(CachedManifestEntry{
+		ItemID:    "itm_live",
+		CachedAt:  1000,
+		ExpiresAt: 9999999999,
+		Manifest:  baseManifest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ks.GetCachedManifest("itm_expired"); got != nil {
+		t.Fatalf("expected expired manifest cache entry to be pruned on write, got %+v", got)
+	}
+	if got, _ := ks.GetCachedManifest("itm_live"); got == nil {
+		t.Fatal("expected live manifest cache entry to be retained")
+	}
+
+	// MemoryKeyStore SeenMsgs cap & deterministic ReplayWatermarkTS advancement (within 30-day window).
+	mem := NewMemoryKeyStore()
+	seenBase := time.Now().Unix() - int64(DefaultSeenMsgMaxEntries) - 10
+	mem.mu.Lock()
+	for i := 0; i < DefaultSeenMsgMaxEntries; i++ {
+		const hexDigits = "0123456789abcdef"
+		hexID := strings.Repeat("0", 24) + string([]byte{
+			hexDigits[(i>>28)&0xf], hexDigits[(i>>24)&0xf],
+			hexDigits[(i>>20)&0xf], hexDigits[(i>>16)&0xf],
+			hexDigits[(i>>12)&0xf], hexDigits[(i>>8)&0xf],
+			hexDigits[(i>>4)&0xf], hexDigits[i&0xf],
+		})
+		mem.st.SeenMsgs[hexID] = SeenMsgEntry{
+			MsgID:     hexID,
+			CreatedAt: int64(1000 + i),
+			SeenAt:    seenBase + int64(i),
+		}
+	}
+	mem.mu.Unlock()
+	if err := mem.MarkSeenMsgID(strings.Repeat("f", 32), time.Now().Unix(), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if len(mem.st.SeenMsgs) != DefaultSeenMsgMaxEntries {
+		t.Fatalf("expected SeenMsgs capped at %d, got %d", DefaultSeenMsgMaxEntries, len(mem.st.SeenMsgs))
+	}
+	wm, _ := mem.GetReplayWatermark()
+	if wm != 1000 {
+		t.Fatalf("expected ReplayWatermarkTS=1000 from evicted oldest entry, got %d", wm)
+	}
+	if seen, _ := mem.HasSeenMsgID(strings.Repeat("0", 32)); seen {
+		t.Fatal("expected oldest entry 000..000 to be evicted")
 	}
 }
