@@ -1,10 +1,6 @@
 package com.yellowdking.synctool.crypto
 
 import java.math.BigInteger
-import java.net.Inet4Address
-import java.net.Inet6Address
-import java.net.InetAddress
-import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -99,11 +95,6 @@ object KeysAndAuth {
     private val PREFIX_DEVICE_ID = "synctool-v1/device-id:".toByteArray(StandardCharsets.UTF_8)
     private val PREFIX_MAILBOX_ID = "synctool-v1/mailbox-id:".toByteArray(StandardCharsets.UTF_8)
     private val PREFIX_DEVICE_CARD = "synctool-v1/device-card\n".toByteArray(StandardCharsets.UTF_8)
-
-    private val PREFIX_ACCESS_KEY = "synctool-v1/access-key:".toByteArray(StandardCharsets.UTF_8)
-    private val PREFIX_DEPOSIT_TOKEN = "synctool-v1/deposit-token:".toByteArray(StandardCharsets.UTF_8)
-    private val PREFIX_UPLOAD_TOKEN = "synctool-v1/upload-token:".toByteArray(StandardCharsets.UTF_8)
-    private const val PREFIX_MAILBOX_AUTH_IN = "synctool-v1/mailbox-auth\n"
 
     // RFC 8410 DER prefixes (CRYPTO_AND_AUTH.md §2.2)
     val ED25519_PKCS8_PREFIX: ByteArray = byteArrayOf(
@@ -522,302 +513,26 @@ object KeysAndAuth {
 
     // --- Canonical Relay Origin & IP Helpers (Never echoes raw input in exceptions!) ---
 
-    fun canonicalRelayOrigin(raw: String): String {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) {
-            throw CryptoException.InvalidRelayUrl("empty URL")
-        }
-        for (i in trimmed.indices) {
-            val c = trimmed[i].code
-            if (c <= 0x20 || c >= 0x7f) {
-                throw CryptoException.InvalidRelayUrl("URL contains control, whitespace, or non-ASCII characters")
-            }
-        }
-        if ('#' in trimmed || '?' in trimmed) {
-            throw CryptoException.InvalidRelayUrl("origin must not contain query or fragment")
-        }
-        val uri = try {
-            URI(trimmed)
-        } catch (_: Exception) {
-            throw CryptoException.InvalidRelayUrl("malformed URL")
-        }
-        val scheme = uri.scheme?.lowercase()
-            ?: throw CryptoException.InvalidRelayUrl("missing scheme")
-        if (scheme != "https" && scheme != "http") {
-            throw CryptoException.InvalidRelayUrl("unsupported scheme")
-        }
-        if (uri.isOpaque || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) {
-            throw CryptoException.InvalidRelayUrl("origin must not contain userinfo, query, or fragment")
-        }
-        val rawPath = uri.rawPath ?: ""
-        if (rawPath.isNotEmpty() && rawPath != "/") {
-            throw CryptoException.InvalidRelayUrl("origin must not contain path")
-        }
-        val authority = uri.rawAuthority
-            ?: throw CryptoException.InvalidRelayUrl("missing host authority")
-        if ('@' in authority || '%' in authority) {
-            throw CryptoException.InvalidRelayUrl("origin authority must not contain userinfo or zone/percent escapes")
-        }
+    fun canonicalRelayOrigin(raw: String): String = RelayOrigin.canonicalRelayOrigin(raw)
 
-        val (rawHost, rawPortStr) = splitHostPortAuthority(authority)
-        if (rawHost.isEmpty() || '/' in rawHost || '\\' in rawHost) {
-            throw CryptoException.InvalidRelayUrl("invalid host")
-        }
+    fun isLoopbackHost(host: String): Boolean = RelayOrigin.isLoopbackHost(host)
 
-        val canonicalHost = canonicalizeHost(rawHost)
-        val portNum = if (rawPortStr == null) {
-            if (scheme == "https") 443 else 80
-        } else {
-            if (rawPortStr.isEmpty() || !rawPortStr.all { it in '0'..'9' }) {
-                throw CryptoException.InvalidRelayUrl("invalid port")
-            }
-            val parsed = rawPortStr.toIntOrNull()
-                ?: throw CryptoException.InvalidRelayUrl("port out of range")
-            if (parsed !in 1..65535) {
-                throw CryptoException.InvalidRelayUrl("port must be in 1..65535")
-            }
-            parsed
-        }
-
-        if (scheme == "http" && !isLoopbackHost(canonicalHost)) {
-            throw CryptoException.InvalidRelayUrl("http scheme only permitted for loopback")
-        }
-
-        val formattedHost = if (':' in canonicalHost && !canonicalHost.startsWith("[")) {
-            "[$canonicalHost]"
-        } else {
-            canonicalHost
-        }
-        return "$scheme://$formattedHost:$portNum"
-    }
-
-    private fun splitHostPortAuthority(authority: String): Pair<String, String?> {
-        if (authority.startsWith("[")) {
-            val closeIdx = authority.indexOf(']')
-            if (closeIdx < 0) {
-                throw CryptoException.InvalidRelayUrl("unclosed IPv6 bracket")
-            }
-            val inside = authority.substring(1, closeIdx)
-            if (inside.isEmpty()) {
-                throw CryptoException.InvalidRelayUrl("empty IPv6 literal")
-            }
-            val rest = authority.substring(closeIdx + 1)
-            return when {
-                rest.isEmpty() -> "[${inside}]" to null
-                rest.startsWith(":") -> {
-                    val portPart = rest.substring(1)
-                    if (portPart.isEmpty()) {
-                        throw CryptoException.InvalidRelayUrl("empty port after colon")
-                    }
-                    "[${inside}]" to portPart
-                }
-                else -> throw CryptoException.InvalidRelayUrl("invalid characters after IPv6 literal")
-            }
-        }
-        val firstColon = authority.indexOf(':')
-        if (firstColon < 0) {
-            return authority to null
-        }
-        if (authority.indexOf(':', firstColon + 1) >= 0) {
-            throw CryptoException.InvalidRelayUrl("unbracketed IPv6 literal")
-        }
-        val hostPart = authority.substring(0, firstColon)
-        val portPart = authority.substring(firstColon + 1)
-        if (portPart.isEmpty()) {
-            throw CryptoException.InvalidRelayUrl("empty port after colon")
-        }
-        return hostPart to portPart
-    }
-
-    private fun canonicalizeHost(rawHost: String): String {
-        if (rawHost.startsWith("[") && rawHost.endsWith("]")) {
-            val inner = rawHost.substring(1, rawHost.length - 1)
-            if ('%' in inner || inner.isEmpty()) {
-                throw CryptoException.InvalidRelayUrl("invalid IPv6 literal")
-            }
-            val bytes16 = parseStrictIpv6(inner)
-                ?: throw CryptoException.InvalidRelayUrl("invalid IPv6 literal")
-            return formatRfc5952Ipv6(bytes16)
-        }
-        val lower = rawHost.lowercase()
-        val ipv4 = parseStrictIpv4(lower)
-        if (ipv4 != null) {
-            return "${ipv4[0].toInt() and 0xff}.${ipv4[1].toInt() and 0xff}.${ipv4[2].toInt() and 0xff}.${ipv4[3].toInt() and 0xff}"
-        }
-        // Reject partial numeric / malformed IPv4 lookalikes if needed, or validate hostname chars
-        for (c in lower) {
-            val ok = (c in 'a'..'z') || (c in '0'..'9') || c == '.' || c == '-'
-            if (!ok) throw CryptoException.InvalidRelayUrl("invalid hostname character")
-        }
-        return lower
-    }
-
-    fun isLoopbackHost(host: String): Boolean {
-        val h = host.trim().removeSurrounding("[", "]").lowercase()
-        if (h == "localhost") return true
-        val v4 = parseStrictIpv4(h)
-        if (v4 != null) {
-            return (v4[0].toInt() and 0xff) == 127
-        }
-        val v6 = parseStrictIpv6(h) ?: return false
-        // ::1
-        var allZeroPrefix = true
-        for (i in 0 until 15) {
-            if (v6[i].toInt() != 0) {
-                allZeroPrefix = false
-                break
-            }
-        }
-        if (allZeroPrefix && v6[15].toInt() == 1) return true
-        // ::ffff:127.x.x.x (IPv4-mapped loopback)
-        if (isIpv4MappedIpv6(v6) && (v6[12].toInt() and 0xff) == 127) {
-            return true
-        }
-        return false
-    }
-
-    fun isIpHost(host: String): Boolean {
-        var h = host.trim().removeSurrounding("[", "]")
-        val pct = h.indexOf('%')
-        if (pct >= 0) h = h.substring(0, pct)
-        if (h.isEmpty()) return false
-        return parseStrictIpv4(h) != null || parseStrictIpv6(h) != null
-    }
-
-    private fun parseStrictIpv4(s: String): ByteArray? {
-        val parts = s.split('.')
-        if (parts.size != 4) return null
-        val out = ByteArray(4)
-        for (i in 0 until 4) {
-            val p = parts[i]
-            if (p.isEmpty() || p.length > 3 || !p.all { it in '0'..'9' }) return null
-            if (p.length > 1 && p.startsWith("0")) return null
-            val n = p.toIntOrNull() ?: return null
-            if (n !in 0..255) return null
-            out[i] = n.toByte()
-        }
-        return out
-    }
-
-    private fun parseStrictIpv6(s: String): ByteArray? {
-        if (s.isEmpty() || '%' in s) return null
-        // Delegate strict literal parsing without DNS lookup by validating characters first:
-        for (c in s) {
-            val ok = (c in '0'..'9') || (c in 'a'..'f') || (c in 'A'..'F') || c == ':' || c == '.'
-            if (!ok) return null
-        }
-        if (':' !in s) return null
-        return try {
-            // InetAddress.getByName on bracketed "[...]" IPv6 literals NEVER performs DNS lookups.
-            val addr = InetAddress.getByName("[$s]")
-            when (addr) {
-                is Inet6Address -> addr.address
-                is Inet4Address -> {
-                    // Java InetAddress.getByName("[::ffff:127.0.0.1]") unwraps IPv4-mapped IPv6 into Inet4Address!
-                    // Reconstruct the exact 16-byte ::ffff:w.x.y.z representation so RelayID matches Go netip.Addr!
-                    val v4 = addr.address
-                    ByteArray(16).also { b ->
-                        b[10] = 0xff.toByte()
-                        b[11] = 0xff.toByte()
-                        System.arraycopy(v4, 0, b, 12, 4)
-                    }
-                }
-                else -> null
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun isIpv4MappedIpv6(bytes16: ByteArray): Boolean {
-        for (i in 0 until 10) {
-            if (bytes16[i].toInt() != 0) return false
-        }
-        return (bytes16[10].toInt() and 0xff) == 0xff && (bytes16[11].toInt() and 0xff) == 0xff
-    }
-
-    private fun formatRfc5952Ipv6(bytes16: ByteArray): String {
-        if (isIpv4MappedIpv6(bytes16)) {
-            val a = bytes16[12].toInt() and 0xff
-            val b = bytes16[13].toInt() and 0xff
-            val c = bytes16[14].toInt() and 0xff
-            val d = bytes16[15].toInt() and 0xff
-            return "::ffff:$a.$b.$c.$d"
-        }
-        val groups = IntArray(8)
-        for (i in 0 until 8) {
-            groups[i] = ((bytes16[i * 2].toInt() and 0xff) shl 8) or (bytes16[i * 2 + 1].toInt() and 0xff)
-        }
-        var bestStart = -1
-        var bestLen = 0
-        var curStart = -1
-        var curLen = 0
-        for (i in 0 until 8) {
-            if (groups[i] == 0) {
-                if (curStart < 0) {
-                    curStart = i
-                    curLen = 1
-                } else {
-                    curLen++
-                }
-                if (curLen > bestLen && curLen >= 2) {
-                    bestStart = curStart
-                    bestLen = curLen
-                }
-            } else {
-                curStart = -1
-                curLen = 0
-            }
-        }
-        val sb = StringBuilder()
-        var i = 0
-        while (i < 8) {
-            if (i == bestStart) {
-                sb.append("::")
-                i += bestLen
-                continue
-            }
-            if (sb.isNotEmpty() && !sb.endsWith("::")) {
-                sb.append(':')
-            }
-            sb.append(groups[i].toString(16))
-            i++
-        }
-        return sb.toString()
-    }
+    fun isIpHost(host: String): Boolean = RelayOrigin.isIpHost(host)
 
     // --- Relay Access & Mailbox Ownership Request Signing (CRYPTO_AND_AUTH.md §7) ---
 
-    fun deriveRelayHmacKey(accessKey: String): ByteArray {
-        return sha256(PREFIX_ACCESS_KEY, accessKey.toByteArray(StandardCharsets.UTF_8))
-    }
+    fun deriveRelayHmacKey(accessKey: String): ByteArray = RelayAuth.deriveRelayHmacKey(accessKey)
 
-    fun hashDepositToken(rawToken: String): String {
-        return toLowerHex(sha256(PREFIX_DEPOSIT_TOKEN, rawToken.toByteArray(StandardCharsets.UTF_8)))
-    }
+    fun hashDepositToken(rawToken: String): String = RelayAuth.hashDepositToken(rawToken)
 
-    fun hashUploadToken(rawToken: String): String {
-        return toLowerHex(sha256(PREFIX_UPLOAD_TOKEN, rawToken.toByteArray(StandardCharsets.UTF_8)))
-    }
+    fun hashUploadToken(rawToken: String): String = RelayAuth.hashUploadToken(rawToken)
 
-    fun bodyBindingControl(rawBody: ByteArray?): String {
-        val sum = sha256(rawBody ?: ByteArray(0))
-        return "sha256:${toLowerHex(sum)}"
-    }
+    fun bodyBindingControl(rawBody: ByteArray?): String = RelayAuth.bodyBindingControl(rawBody)
 
-    fun bodyBindingStream(contentLength: Long): String {
-        return "stream:$contentLength"
-    }
+    fun bodyBindingStream(contentLength: Long): String = RelayAuth.bodyBindingStream(contentLength)
 
-    fun extraTokenBinding(depositToken: String = "", uploadToken: String = ""): String {
-        if (depositToken.isNotEmpty()) {
-            return "deposit:${hashDepositToken(depositToken)}"
-        }
-        if (uploadToken.isNotEmpty()) {
-            return "upload:${hashUploadToken(uploadToken)}"
-        }
-        return ""
-    }
+    fun extraTokenBinding(depositToken: String = "", uploadToken: String = ""): String =
+        RelayAuth.extraTokenBinding(depositToken, uploadToken)
 
     fun buildCanonicalRequest(
         method: String,
@@ -826,24 +541,7 @@ object KeysAndAuth {
         nonce: String,
         bodyBinding: String,
         extraTokenBinding: String,
-    ): String {
-        return buildString(
-            method.length + pathAndRawQuery.length + ts.length + nonce.length +
-                bodyBinding.length + extraTokenBinding.length + 5
-        ) {
-            append(method.uppercase())
-            append('\n')
-            append(pathAndRawQuery)
-            append('\n')
-            append(ts)
-            append('\n')
-            append(nonce)
-            append('\n')
-            append(bodyBinding)
-            append('\n')
-            append(extraTokenBinding)
-        }
-    }
+    ): String = RelayAuth.buildCanonicalRequest(method, pathAndRawQuery, ts, nonce, bodyBinding, extraTokenBinding)
 
     fun signRelayRequest(
         accessKey: String,
@@ -853,16 +551,7 @@ object KeysAndAuth {
         nonce: String,
         bodyBinding: String,
         extraTokenBinding: String,
-    ): String {
-        val hmacKey = deriveRelayHmacKey(accessKey)
-        try {
-            val canon = buildCanonicalRequest(method, pathAndRawQuery, ts, nonce, bodyBinding, extraTokenBinding)
-            val mac = hmacSha256(hmacKey, canon.toByteArray(StandardCharsets.UTF_8))
-            return toLowerHex(mac)
-        } finally {
-            zeroBytes(hmacKey)
-        }
-    }
+    ): String = RelayAuth.signRelayRequest(accessKey, method, pathAndRawQuery, ts, nonce, bodyBinding, extraTokenBinding)
 
     fun verifyRelayRequest(
         accessKey: String,
@@ -873,22 +562,7 @@ object KeysAndAuth {
         bodyBinding: String,
         extraTokenBinding: String,
         sigHex: String,
-    ): Boolean {
-        if (!isLowerHex(sigHex, 64)) return false
-        val got = try {
-            fromHex(sigHex)
-        } catch (_: Exception) {
-            return false
-        }
-        val hmacKey = deriveRelayHmacKey(accessKey)
-        try {
-            val canon = buildCanonicalRequest(method, pathAndRawQuery, ts, nonce, bodyBinding, extraTokenBinding)
-            val expected = hmacSha256(hmacKey, canon.toByteArray(StandardCharsets.UTF_8))
-            return constantTimeEquals(expected, got)
-        } finally {
-            zeroBytes(hmacKey)
-        }
-    }
+    ): Boolean = RelayAuth.verifyRelayRequest(accessKey, method, pathAndRawQuery, ts, nonce, bodyBinding, extraTokenBinding, sigHex)
 
     fun buildMailboxSigInput(
         method: String,
@@ -897,22 +571,7 @@ object KeysAndAuth {
         ts: String,
         nonce: String,
         bodyBinding: String,
-    ): String {
-        return buildString {
-            append(PREFIX_MAILBOX_AUTH_IN)
-            append(method.uppercase())
-            append('\n')
-            append(pathAndRawQuery)
-            append('\n')
-            append(mailboxId)
-            append('\n')
-            append(ts)
-            append('\n')
-            append(nonce)
-            append('\n')
-            append(bodyBinding)
-        }
-    }
+    ): String = RelayAuth.buildMailboxSigInput(method, pathAndRawQuery, mailboxId, ts, nonce, bodyBinding)
 
     fun signMailboxRequest(
         mailboxAuthSeed32: ByteArray,
@@ -922,11 +581,7 @@ object KeysAndAuth {
         ts: String,
         nonce: String,
         bodyBinding: String,
-    ): String {
-        val input = buildMailboxSigInput(method, pathAndRawQuery, mailboxId, ts, nonce, bodyBinding)
-        val sig = ed25519Sign(mailboxAuthSeed32, input.toByteArray(StandardCharsets.UTF_8))
-        return b64uEncode(sig)
-    }
+    ): String = RelayAuth.signMailboxRequest(mailboxAuthSeed32, method, pathAndRawQuery, mailboxId, ts, nonce, bodyBinding)
 
     fun verifyMailboxRequest(
         mailboxAuthPk32: ByteArray,
@@ -937,17 +592,7 @@ object KeysAndAuth {
         nonce: String,
         bodyBinding: String,
         sigB64u: String,
-    ): Boolean {
-        if (mailboxAuthPk32.size != 32) return false
-        val sig = try {
-            b64uDecode(sigB64u)
-        } catch (_: Exception) {
-            return false
-        }
-        if (sig.size != 64) return false
-        val input = buildMailboxSigInput(method, pathAndRawQuery, mailboxId, ts, nonce, bodyBinding)
-        return ed25519VerifyStrict(mailboxAuthPk32, input.toByteArray(StandardCharsets.UTF_8), sig)
-    }
+    ): Boolean = RelayAuth.verifyMailboxRequest(mailboxAuthPk32, method, pathAndRawQuery, mailboxId, ts, nonce, bodyBinding, sigB64u)
 
     fun generateNonceHex(): String {
         val b = randomBytes(16)
