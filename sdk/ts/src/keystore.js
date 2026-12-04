@@ -84,6 +84,8 @@ export class MemoryKeyStore {
     this._seenMinCapacity = Math.max(0, options.seenMinCapacity ?? DEFAULT_SEEN_MIN_CAPACITY);
     this._seenMaxCapacity = Math.max(this._seenMinCapacity, options.seenMaxCapacity ?? DEFAULT_SEEN_MAX_CAPACITY);
     this._replayWatermarkTs = 0;
+    /** @type {number | null} */
+    this._minSeenAt = null;
   }
 
   async loadOrCreateMasterSeed() {
@@ -186,7 +188,15 @@ export class MemoryKeyStore {
    */
   async markSeenMsgID(msgId, createdAt, seenAt = Math.floor(Date.now() / 1000)) {
     const id = String(msgId ?? '').toLowerCase().trim();
+    const prev = this._seenMsgIds.get(id);
     this._seenMsgIds.set(id, { msgId: id, createdAt, seenAt });
+    if (prev && this._minSeenAt !== null && prev.seenAt === this._minSeenAt && seenAt > this._minSeenAt) {
+      this._minSeenAt = null;
+    } else if (this._seenMsgIds.size === 1) {
+      this._minSeenAt = seenAt;
+    } else if (this._minSeenAt !== null && seenAt < this._minSeenAt) {
+      this._minSeenAt = seenAt;
+    }
     this._pruneSeen(seenAt);
   }
 
@@ -198,13 +208,58 @@ export class MemoryKeyStore {
   _pruneSeen(nowSec) {
     if (this._seenMsgIds.size <= this._seenMinCapacity) return;
     const cutoff = nowSec - this._seenRetentionSec;
+    const overMax = this._seenMsgIds.size - this._seenMaxCapacity;
+    if (overMax <= 0) {
+      if (this._minSeenAt === null) {
+        let m = null;
+        for (const e of this._seenMsgIds.values()) {
+          if (m === null || e.seenAt < m) m = e.seenAt;
+        }
+        this._minSeenAt = m;
+      }
+      if (this._minSeenAt !== null && this._minSeenAt >= cutoff) return;
+    } else if (overMax === 1 && this._minSeenAt !== null && this._minSeenAt >= cutoff) {
+      let victim = null;
+      let secondSeenAt = null;
+      for (const e of this._seenMsgIds.values()) {
+        if (!victim) {
+          victim = e;
+          continue;
+        }
+        const smaller = e.seenAt !== victim.seenAt
+          ? e.seenAt < victim.seenAt
+          : (e.createdAt !== victim.createdAt ? e.createdAt < victim.createdAt : e.msgId.localeCompare(victim.msgId) < 0);
+        if (smaller) {
+          if (secondSeenAt === null || victim.seenAt < secondSeenAt) secondSeenAt = victim.seenAt;
+          victim = e;
+        } else if (secondSeenAt === null || e.seenAt < secondSeenAt) {
+          secondSeenAt = e.seenAt;
+        }
+      }
+      if (victim) {
+        if (typeof victim.createdAt === 'number' && victim.createdAt > this._replayWatermarkTs) {
+          this._replayWatermarkTs = victim.createdAt;
+        }
+        this._seenMsgIds.delete(victim.msgId);
+      }
+      this._minSeenAt = secondSeenAt;
+      return;
+    }
+
     const sorted = Array.from(this._seenMsgIds.values()).sort(
       (a, b) => (a.seenAt - b.seenAt) || (a.createdAt - b.createdAt) || a.msgId.localeCompare(b.msgId),
     );
+    this._minSeenAt = null;
     for (const entry of sorted) {
-      const overMax = this._seenMsgIds.size > this._seenMaxCapacity;
-      if (!overMax && this._seenMsgIds.size <= this._seenMinCapacity) break;
-      if (!overMax && entry.seenAt >= cutoff) break;
+      const needCapEvict = this._seenMsgIds.size > this._seenMaxCapacity;
+      if (!needCapEvict && this._seenMsgIds.size <= this._seenMinCapacity) {
+        this._minSeenAt = entry.seenAt;
+        break;
+      }
+      if (!needCapEvict && entry.seenAt >= cutoff) {
+        this._minSeenAt = entry.seenAt;
+        break;
+      }
       if (typeof entry.createdAt === 'number' && entry.createdAt > this._replayWatermarkTs) {
         this._replayWatermarkTs = entry.createdAt;
       }
