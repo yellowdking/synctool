@@ -167,6 +167,9 @@ func BuildMailboxSigInput(method, pathAndRawQuery, mailboxID, ts, nonce, bodyBin
 
 // SignMailboxRequest computes the 86-char unpadded base64url Ed25519 X-Sync-Mailbox-Sig.
 func SignMailboxRequest(mailboxAuthSK ed25519.PrivateKey, method, pathAndRawQuery, mailboxID, ts, nonce, bodyBinding string) string {
+	if len(mailboxAuthSK) != ed25519.PrivateKeySize {
+		return ""
+	}
 	input := BuildMailboxSigInput(method, pathAndRawQuery, mailboxID, ts, nonce, bodyBinding)
 	sig := ed25519.Sign(mailboxAuthSK, []byte(input))
 	return base64.RawURLEncoding.EncodeToString(sig)
