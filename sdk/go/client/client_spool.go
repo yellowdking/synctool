@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,39 +15,6 @@ import (
 	synccrypto "github.com/yellowdking/synctool/sdk/go/crypto"
 	"github.com/yellowdking/synctool/sdk/go/envelope"
 )
-
-const watchDedupRingCap = 4096
-
-type watchDedupRing struct {
-	ring  [watchDedupRingCap]string
-	head  int
-	count int
-	set   map[string]struct{}
-}
-
-func newWatchDedupRing() *watchDedupRing {
-	return &watchDedupRing{
-		set: make(map[string]struct{}, 128),
-	}
-}
-
-func (r *watchDedupRing) seenOrAdd(id string) bool {
-	if _, ok := r.set[id]; ok {
-		return true
-	}
-	if r.count == watchDedupRingCap {
-		oldest := r.ring[r.head]
-		delete(r.set, oldest)
-		r.ring[r.head] = id
-		r.head = (r.head + 1) % watchDedupRingCap
-	} else {
-		idx := (r.head + r.count) % watchDedupRingCap
-		r.ring[idx] = id
-		r.count++
-	}
-	r.set[id] = struct{}{}
-	return false
-}
 
 // EnsureMailboxRegistered idempotently registers this device's blinded mailbox (PUT /v1/mailboxes/{mailbox_id}).
 // Gracefully treats 403 ERR_SPOOL_DISABLED as non-fatal so --spool=off relays work cleanly.
@@ -358,6 +324,15 @@ func (c *Client) SendToDevice(ctx context.Context, targetDeviceID string, parcel
 
 // --- Mode B Two-Phase Inbox: ListInbox, FetchParcel, WatchInbox ---
 
+func isMailboxNotFoundErr(err error) bool {
+	se, ok := envelope.AsSyncError(err)
+	if !ok || se.Code != envelope.ErrCodeNotFound || se.Details == nil {
+		return false
+	}
+	scope, _ := se.Details["scope"].(string)
+	return scope == "mailbox"
+}
+
 func (c *Client) listRawInboxItems(ctx context.Context) ([]InboxItemMeta, error) {
 	path := "/v1/mailboxes/" + c.mailboxKeys.MailboxID + "/items"
 	opts := reqOptions{
@@ -365,9 +340,9 @@ func (c *Client) listRawInboxItems(ctx context.Context) ([]InboxItemMeta, error)
 		MailboxAuthSK: c.mailboxKeys.AuthPriv,
 	}
 	resp, err := c.doControl(ctx, http.MethodGet, path, nil, opts)
-	// Self-healing: if memory-spool relay restarted and returned 404 ERR_NOT_FOUND for our mailbox,
+	// Self-healing: if memory-spool relay restarted and returned 404 ERR_NOT_FOUND (scope="mailbox"),
 	// transparently re-register the mailbox + peer deposit_tokens once and retry!
-	if envelope.IsCode(err, envelope.ErrCodeNotFound) {
+	if isMailboxNotFoundErr(err) {
 		if healErr := c.syncMailboxInternal(ctx); healErr == nil {
 			resp, err = c.doControl(ctx, http.MethodGet, path, nil, opts)
 		}
@@ -633,192 +608,6 @@ func (c *Client) FetchParcel(ctx context.Context, itemID string, handler ParcelH
 		return nil, err
 	}
 	return manifest, nil
-}
-
-// WatchInbox subscribes to GET /v1/mailboxes/{mailbox_id}/events via SSE (reopening cleanly
-// on 90s reconnect events with since_ts-1 + 4096 FIFO dedup, 60s SSE idle read timeout,
-// 250ms..5s backoff, falling back to 20s Long-Poll if SSE is unavailable, and self-healing
-// automatically if a memory-spool relay restarts).
-func (c *Client) WatchInbox(ctx context.Context, onEvent func(InboxWatchEvent) error) error {
-	done, err := c.beginOp()
-	if err != nil {
-		return err
-	}
-	defer done()
-
-	watermarkTS := time.Now().Unix()
-	if watermarkTS < 0 {
-		watermarkTS = 0
-	}
-	dedup := newWatchDedupRing()
-	usePoll := false
-	healed404 := false
-	backoffAttempt := 0
-	var lastFastReconnect time.Time
-
-	for {
-		if err := ctx.Err(); err != nil {
-			return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", err)
-		}
-		if c.closeCtx != nil && c.closeCtx.Err() != nil {
-			return envelope.NewError(envelope.ErrCodeCancelled, false, 0, "client closed", nil)
-		}
-
-		querySince := watermarkTS - 1
-		if querySince < 0 {
-			querySince = 0
-		}
-
-		if !usePoll {
-			path := fmt.Sprintf("/v1/mailboxes/%s/events?mode=sse&since_ts=%d", c.mailboxKeys.MailboxID, querySince)
-			streamBody, err := c.openSSEStreamWithIdleTimeout(ctx, path, reqOptions{
-				MailboxID:     c.mailboxKeys.MailboxID,
-				MailboxAuthSK: c.mailboxKeys.AuthPriv,
-			})
-			if err != nil {
-				if ctx.Err() != nil {
-					return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", ctx.Err())
-				}
-				if c.closeCtx != nil && c.closeCtx.Err() != nil {
-					return envelope.NewError(envelope.ErrCodeCancelled, false, 0, "client closed", nil)
-				}
-				if envelope.IsCode(err, envelope.ErrCodeNotFound) && !healed404 {
-					healed404 = true
-					if healErr := c.syncMailboxInternal(ctx); healErr == nil {
-						continue
-					}
-				}
-				if isFatalWatchOrRoomErr(err) || envelope.IsCode(err, envelope.ErrCodeSpoolDisabled) || envelope.IsCode(err, envelope.ErrCodeNotFound) {
-					return err
-				}
-				if serr := sleepWithBackoff(ctx, backoffAttempt, err); serr != nil {
-					return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", serr)
-				}
-				backoffAttempt++
-				usePoll = true
-				continue
-			}
-			healed404 = false
-
-			var cbErr error
-			sawReconnect := false
-			sawAnyEvent := false
-			parseErr := parseSSEStream(streamBody, func(ev sseEvent) error {
-				sawAnyEvent = true
-				switch ev.Event {
-				case "new_item":
-					var item InboxWatchEvent
-					if err := json.Unmarshal([]byte(ev.Data), &item); err != nil {
-						return nil
-					}
-					if item.CreatedAt > watermarkTS {
-						watermarkTS = item.CreatedAt
-					}
-					if dedup.seenOrAdd(item.ItemID) {
-						return nil
-					}
-					if onEvent != nil {
-						if err := onEvent(item); err != nil {
-							cbErr = err
-							return errStopSSE
-						}
-					}
-				case "reconnect":
-					sawReconnect = true
-					return errStopSSE
-				}
-				return nil
-			})
-			_ = streamBody.Close()
-
-			if cbErr != nil {
-				return cbErr
-			}
-			if ctx.Err() != nil {
-				return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", ctx.Err())
-			}
-			if c.closeCtx != nil && c.closeCtx.Err() != nil {
-				return envelope.NewError(envelope.ErrCodeCancelled, false, 0, "client closed", nil)
-			}
-			if sawReconnect {
-				backoffAttempt = 0
-				now := time.Now()
-				if !lastFastReconnect.IsZero() && now.Sub(lastFastReconnect) < 100*time.Millisecond {
-					if serr := sleepWithBackoff(ctx, 0, nil); serr != nil {
-						return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", serr)
-					}
-				}
-				lastFastReconnect = now
-				continue
-			}
-			if parseErr != nil && !errors.Is(parseErr, errStopSSE) {
-				usePoll = true
-			} else if !sawAnyEvent {
-				usePoll = true
-			}
-			if serr := sleepWithBackoff(ctx, backoffAttempt, parseErr); serr != nil {
-				return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", serr)
-			}
-			backoffAttempt++
-			continue
-		}
-
-		// Long-poll fallback
-		path := fmt.Sprintf("/v1/mailboxes/%s/events?mode=poll&wait_sec=20&since_ts=%d", c.mailboxKeys.MailboxID, querySince)
-		resp, err := c.doControl(ctx, http.MethodGet, path, nil, reqOptions{
-			MailboxID:     c.mailboxKeys.MailboxID,
-			MailboxAuthSK: c.mailboxKeys.AuthPriv,
-		})
-		if err != nil {
-			if ctx.Err() != nil {
-				return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", ctx.Err())
-			}
-			if c.closeCtx != nil && c.closeCtx.Err() != nil {
-				return envelope.NewError(envelope.ErrCodeCancelled, false, 0, "client closed", nil)
-			}
-			if envelope.IsCode(err, envelope.ErrCodeNotFound) && !healed404 {
-				healed404 = true
-				if healErr := c.syncMailboxInternal(ctx); healErr == nil {
-					continue
-				}
-			}
-			if isFatalWatchOrRoomErr(err) || envelope.IsCode(err, envelope.ErrCodeSpoolDisabled) || envelope.IsCode(err, envelope.ErrCodeNotFound) {
-				return err
-			}
-			if serr := sleepWithBackoff(ctx, backoffAttempt, err); serr != nil {
-				return envelope.WrapError(envelope.ErrCodeCancelled, false, 0, "watch inbox cancelled", serr)
-			}
-			backoffAttempt++
-			continue
-		}
-		healed404 = false
-		backoffAttempt = 0
-		var out struct {
-			Items    []InboxWatchEvent `json:"items"`
-			ServerTS int64             `json:"server_ts"`
-		}
-		if err := json.Unmarshal(resp.Body, &out); err != nil {
-			return envelope.WrapError(envelope.ErrCodeBadRequest, false, resp.StatusCode, "decode mailbox poll", err)
-		}
-		for _, item := range out.Items {
-			if item.CreatedAt > watermarkTS {
-				watermarkTS = item.CreatedAt
-			}
-			if dedup.seenOrAdd(item.ItemID) {
-				continue
-			}
-			if onEvent != nil {
-				if err := onEvent(item); err != nil {
-					return err
-				}
-			}
-		}
-		if out.ServerTS > watermarkTS {
-			watermarkTS = out.ServerTS
-		}
-		// Retry SSE after a healthy poll cycle so temporary SSE proxy blips self-recover.
-		usePoll = false
-	}
 }
 
 func (c *Client) getSpoolChunk(ctx context.Context, itemID string, partID uint32, txIdx int) ([]byte, error) {
