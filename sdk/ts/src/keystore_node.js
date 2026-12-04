@@ -93,6 +93,7 @@ export class NodeFileKeyStore {
     this._seenMaxCapacity = Math.max(this._seenMinCapacity, options.seenMaxCapacity ?? DEFAULT_SEEN_MAX_CAPACITY);
     this._state = null;
     this._lastMtimeMs = -1;
+    this._minSeenAt = null;
     this._queue = Promise.resolve();
   }
 
@@ -190,10 +191,12 @@ export class NodeFileKeyStore {
       const stat = await fs.stat(filePath).catch(() => null);
       this._state = normalizeParsedState(parsed);
       this._lastMtimeMs = stat ? stat.mtimeMs : Date.now();
+      this._minSeenAt = null;
     } catch (err) {
       if (err?.code === 'ENOENT') {
         if (!this._state) {
           this._state = normalizeParsedState({});
+          this._minSeenAt = null;
         }
         this._lastMtimeMs = -1;
       } else {
@@ -375,23 +378,84 @@ export class NodeFileKeyStore {
       this._withFileLock(async (fs, path) => {
         const st = await this._ensureLoaded(true);
         const id = String(msgId ?? '').toLowerCase().trim();
+        const prev = st.seen_msgs[id];
         st.seen_msgs[id] = { msg_id: id, created_at: createdAt, seen_at: seenAt };
         const keys = Object.keys(st.seen_msgs);
-        if (keys.length > this._seenMinCapacity) {
+        let count = keys.length;
+        if (prev && this._minSeenAt !== null && (prev.seen_at ?? 0) === this._minSeenAt && seenAt > this._minSeenAt) {
+          this._minSeenAt = null;
+        } else if (count === 1) {
+          this._minSeenAt = seenAt;
+        } else if (this._minSeenAt !== null && seenAt < this._minSeenAt) {
+          this._minSeenAt = seenAt;
+        }
+        if (count > this._seenMinCapacity) {
           const cutoff = seenAt - this._seenRetentionSec;
-          const sorted = keys.map((k) => st.seen_msgs[k]).sort(
-            (a, b) => ((a.seen_at ?? 0) - (b.seen_at ?? 0)) || ((a.created_at ?? 0) - (b.created_at ?? 0)) || String(a.msg_id).localeCompare(String(b.msg_id)),
-          );
-          let count = keys.length;
-          for (const entry of sorted) {
-            const overMax = count > this._seenMaxCapacity;
-            if (!overMax && count <= this._seenMinCapacity) break;
-            if (!overMax && (entry.seen_at ?? 0) >= cutoff) break;
-            if (typeof entry.created_at === 'number' && entry.created_at > (st.replay_watermark_ts ?? 0)) {
-              st.replay_watermark_ts = entry.created_at;
+          const overMax = count - this._seenMaxCapacity;
+          let handled = false;
+          if (overMax <= 0) {
+            if (this._minSeenAt === null) {
+              let m = null;
+              for (const k of keys) {
+                const s = st.seen_msgs[k].seen_at ?? 0;
+                if (m === null || s < m) m = s;
+              }
+              this._minSeenAt = m;
             }
-            delete st.seen_msgs[entry.msg_id];
-            count--;
+            if (this._minSeenAt !== null && this._minSeenAt >= cutoff) {
+              handled = true;
+            }
+          } else if (overMax === 1 && this._minSeenAt !== null && this._minSeenAt >= cutoff) {
+            let victim = null;
+            let secondSeenAt = null;
+            for (const k of keys) {
+              const e = st.seen_msgs[k];
+              if (!victim) {
+                victim = e;
+                continue;
+              }
+              const es = e.seen_at ?? 0;
+              const vs = victim.seen_at ?? 0;
+              const ec = e.created_at ?? 0;
+              const vc = victim.created_at ?? 0;
+              const smaller = es !== vs ? es < vs : (ec !== vc ? ec < vc : String(e.msg_id).localeCompare(String(victim.msg_id)) < 0);
+              if (smaller) {
+                if (secondSeenAt === null || vs < secondSeenAt) secondSeenAt = vs;
+                victim = e;
+              } else if (secondSeenAt === null || es < secondSeenAt) {
+                secondSeenAt = es;
+              }
+            }
+            if (victim) {
+              if (typeof victim.created_at === 'number' && victim.created_at > (st.replay_watermark_ts ?? 0)) {
+                st.replay_watermark_ts = victim.created_at;
+              }
+              delete st.seen_msgs[victim.msg_id];
+            }
+            this._minSeenAt = secondSeenAt;
+            handled = true;
+          }
+          if (!handled) {
+            const sorted = keys.map((k) => st.seen_msgs[k]).sort(
+              (a, b) => ((a.seen_at ?? 0) - (b.seen_at ?? 0)) || ((a.created_at ?? 0) - (b.created_at ?? 0)) || String(a.msg_id).localeCompare(String(b.msg_id)),
+            );
+            this._minSeenAt = null;
+            for (const entry of sorted) {
+              const needCapEvict = count > this._seenMaxCapacity;
+              if (!needCapEvict && count <= this._seenMinCapacity) {
+                this._minSeenAt = entry.seen_at ?? 0;
+                break;
+              }
+              if (!needCapEvict && (entry.seen_at ?? 0) >= cutoff) {
+                this._minSeenAt = entry.seen_at ?? 0;
+                break;
+              }
+              if (typeof entry.created_at === 'number' && entry.created_at > (st.replay_watermark_ts ?? 0)) {
+                st.replay_watermark_ts = entry.created_at;
+              }
+              delete st.seen_msgs[entry.msg_id];
+              count--;
+            }
           }
         }
         await this._persist(fs, path);
