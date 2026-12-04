@@ -23,6 +23,7 @@ data class SyncClientConfig(
     val platform: String = defaultPlatform(),
     val tempDir: File? = null,
     val onCertExpiring: ((RelayCertExpiringEvent) -> Unit)? = null,
+    val httpClient: okhttp3.OkHttpClient? = null,
 ) {
     companion object {
         fun defaultPlatform(): String {
@@ -88,6 +89,7 @@ data class SpoolCaps(
     @SerialName("max_manifest_downloads") val maxManifestDownloads: Int = 0,
     @SerialName("max_downloads_per_chunk") val maxDownloadsPerChunk: Int = 0,
     @SerialName("max_deposit_tokens_per_mailbox") val maxDepositTokensPerMailbox: Int = 0,
+    @SerialName("spool_ephemeral_wrap") val spoolEphemeralWrap: Boolean = false,
 )
 
 @Serializable
