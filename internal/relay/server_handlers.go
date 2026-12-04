@@ -232,6 +232,9 @@ func (s *Server) handleRoomEvents(w http.ResponseWriter, r *http.Request, roomID
 		case <-timer.C:
 			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
 			writeJSON(w, http.StatusOK, snap)
+		case <-s.shuttingDown:
+			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
+			writeJSON(w, http.StatusOK, snap)
 		case <-r.Context().Done():
 		}
 		return
@@ -322,6 +325,13 @@ func (s *Server) handleRoomEvents(w http.ResponseWriter, r *http.Request, roomID
 			}
 			_ = ac.rc.SetWriteDeadline(time.Time{})
 		case <-maxTimer.C:
+			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
+			_, _ = fmt.Fprintf(w, "event: reconnect\ndata: {\"since\":%d}\n\n", lastSeq)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		case <-s.shuttingDown:
 			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
 			_, _ = fmt.Fprintf(w, "event: reconnect\ndata: {\"since\":%d}\n\n", lastSeq)
 			if flusher != nil {
@@ -581,6 +591,9 @@ func (s *Server) handleMailboxEvents(w http.ResponseWriter, r *http.Request, mai
 		case <-timer.C:
 			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
 			writeJSON(w, http.StatusOK, map[string]any{"items": []MailboxEventItem{}, "server_ts": s.cfg.NowFunc().Unix()})
+		case <-s.shuttingDown:
+			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
+			writeJSON(w, http.StatusOK, map[string]any{"items": []MailboxEventItem{}, "server_ts": s.cfg.NowFunc().Unix()})
 		case <-r.Context().Done():
 		}
 		return
@@ -653,6 +666,13 @@ func (s *Server) handleMailboxEvents(w http.ResponseWriter, r *http.Request, mai
 			}
 			_ = ac.rc.SetWriteDeadline(time.Time{})
 		case <-maxTimer.C:
+			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
+			_, _ = fmt.Fprintf(w, "event: reconnect\ndata: {\"since_ts\":%d}\n\n", sinceTS)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return
+		case <-s.shuttingDown:
 			_ = ac.rc.SetWriteDeadline(time.Now().Add(ControlDeadline))
 			_, _ = fmt.Fprintf(w, "event: reconnect\ndata: {\"since_ts\":%d}\n\n", sinceTS)
 			if flusher != nil {
