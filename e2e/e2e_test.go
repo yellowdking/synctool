@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,10 +98,15 @@ func startRealRelay(t *testing.T, modify func(*relay.Config)) *runningRelay {
 		Server:    srv,
 		HTTP:      httpSrv,
 	}
+	var stopped atomic.Bool
 	rr.Cleanup = func() {
+		if !stopped.CompareAndSwap(false, true) {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = httpSrv.Shutdown(ctx)
+		_ = rawLn.Close()
 		srv.Close()
 	}
 	t.Cleanup(rr.Cleanup)
@@ -264,6 +270,7 @@ func TestE2E_TLS13_SPKIPin_And_Stealth404(t *testing.T) {
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13},
 		},
 	}
+	defer rawClient.CloseIdleConnections()
 	resp, err := rawClient.Get(rr.Origin + "/v1/ping")
 	if err != nil {
 		t.Fatalf("raw probe failed: %v", err)
