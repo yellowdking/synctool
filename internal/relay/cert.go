@@ -11,12 +11,15 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"fmt"
+	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -33,15 +36,53 @@ type CertBundle struct {
 	ExpiresAt     int64
 }
 
+type fileSnapshot struct {
+	modTime time.Time
+	size    int64
+	sha256  [32]byte
+}
+
 type CertManager struct {
-	mode     TLSMode
-	certPath string
-	keyPath  string
-	current  atomic.Pointer[CertBundle]
+	mu            sync.Mutex
+	mode          TLSMode
+	certPath      string
+	keyPath       string
+	publicHost    string
+	autoRenew     bool
+	nowFunc       func() time.Time
+	checkInterval time.Duration
+	lastCheck     time.Time
+	certSnap      fileSnapshot
+	keySnap       fileSnapshot
+	logger        *log.Logger
+	current       atomic.Pointer[CertBundle]
 }
 
 func NewCertManager(cfg ResolvedConfig) (*CertManager, error) {
-	cm := &CertManager{mode: cfg.TLSMode}
+	return NewCertManagerWithLogger(cfg, nil)
+}
+
+// NewCertManagerWithLogger initializes a CertManager with clock, auto-renewal, and hot-reload support.
+func NewCertManagerWithLogger(cfg ResolvedConfig, logger *log.Logger) (*CertManager, error) {
+	nowFn := cfg.NowFunc
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	checkInt := cfg.CertCheckInterval
+	if checkInt <= 0 {
+		checkInt = CertCheckIntervalDefault
+	}
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	cm := &CertManager{
+		mode:          cfg.TLSMode,
+		publicHost:    cfg.PublicHost,
+		autoRenew:     cfg.TLSAutoRenew,
+		nowFunc:       nowFn,
+		checkInterval: checkInt,
+		logger:        logger,
+	}
 	switch cfg.TLSMode {
 	case TLSOff:
 		return cm, nil
@@ -51,6 +92,9 @@ func NewCertManager(cfg ResolvedConfig) (*CertManager, error) {
 		if err := cm.Reload(); err != nil {
 			return nil, err
 		}
+		cm.mu.Lock()
+		cm.lastCheck = nowFn()
+		cm.mu.Unlock()
 		return cm, nil
 	case TLSSelfSigned:
 		if cfg.DataDir != "" {
@@ -60,14 +104,25 @@ func NewCertManager(cfg ResolvedConfig) (*CertManager, error) {
 				if err := cm.Reload(); err != nil {
 					return nil, err
 				}
+				now := nowFn()
+				cm.mu.Lock()
+				cm.lastCheck = now
+				if cm.autoRenew {
+					cm.maybeAutoRenewLocked(now)
+				}
+				cm.mu.Unlock()
 				return cm, nil
 			}
 		}
-		b, err := GenerateSelfSignedCert(cfg.PublicHost, cfg.NowFunc(), cm.certPath, cm.keyPath)
+		now := nowFn()
+		b, err := GenerateSelfSignedCert(cfg.PublicHost, now, cm.certPath, cm.keyPath)
 		if err != nil {
 			return nil, err
 		}
 		cm.current.Store(b)
+		cm.mu.Lock()
+		cm.lastCheck = now
+		cm.mu.Unlock()
 		return cm, nil
 	default:
 		return nil, fmt.Errorf("unsupported tls mode: %s", cfg.TLSMode)
@@ -82,13 +137,13 @@ func fileExists(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-func LoadCertBundle(certPath, keyPath string) (*CertBundle, error) {
-	tc, err := tls.LoadX509KeyPair(certPath, keyPath)
+func parseCertBundlePEM(certPEM, keyPEM []byte) (*CertBundle, error) {
+	tc, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, err
 	}
 	if len(tc.Certificate) == 0 {
-		return nil, fmt.Errorf("certificate chain empty in %s", certPath)
+		return nil, fmt.Errorf("certificate chain empty")
 	}
 	leaf, err := x509.ParseCertificate(tc.Certificate[0])
 	if err != nil {
@@ -101,6 +156,47 @@ func LoadCertBundle(certPath, keyPath string) (*CertBundle, error) {
 		SPKISHA256Hex: SPKISHA256Hex(leaf),
 		ExpiresAt:     leaf.NotAfter.Unix(),
 	}, nil
+}
+
+func loadCertBundleWithMeta(certPath, keyPath string) (*CertBundle, fileSnapshot, fileSnapshot, error) {
+	stCert, err := os.Stat(certPath)
+	if err != nil {
+		return nil, fileSnapshot{}, fileSnapshot{}, err
+	}
+	stKey, err := os.Stat(keyPath)
+	if err != nil {
+		return nil, fileSnapshot{}, fileSnapshot{}, err
+	}
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, fileSnapshot{}, fileSnapshot{}, err
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fileSnapshot{}, fileSnapshot{}, err
+	}
+	defer clear(keyPEM)
+
+	b, err := parseCertBundlePEM(certPEM, keyPEM)
+	if err != nil {
+		return nil, fileSnapshot{}, fileSnapshot{}, err
+	}
+	certSnap := fileSnapshot{
+		modTime: stCert.ModTime(),
+		size:    stCert.Size(),
+		sha256:  sha256.Sum256(certPEM),
+	}
+	keySnap := fileSnapshot{
+		modTime: stKey.ModTime(),
+		size:    stKey.Size(),
+		sha256:  sha256.Sum256(keyPEM),
+	}
+	return b, certSnap, keySnap, nil
+}
+
+func LoadCertBundle(certPath, keyPath string) (*CertBundle, error) {
+	b, _, _, err := loadCertBundleWithMeta(certPath, keyPath)
+	return b, err
 }
 
 func ReadLeafCert(certPath string) (*x509.Certificate, error) {
@@ -266,19 +362,42 @@ func GenerateSelfSignedCertWithKey(priv *ecdsa.PrivateKey, publicHosts string, n
 		}
 	}
 
+	b, certPEM, keyPEM, err := buildSelfSignedCertWithKey(priv, publicHosts, now)
+	if keyPEM != nil {
+		defer clear(keyPEM)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if certPath != "" && keyPath != "" {
+		if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
+			return nil, err
+		}
+		if err := atomicWriteFile(certPath, certPEM, 0o600); err != nil {
+			return nil, err
+		}
+		if err := atomicWriteFile(keyPath, keyPEM, 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return b, nil
+}
+
+func buildSelfSignedCertWithKey(priv *ecdsa.PrivateKey, publicHosts string, now time.Time) (*CertBundle, []byte, []byte, error) {
 	var err error
 	if priv == nil {
 		priv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 	} else if priv.Curve != elliptic.P256() {
-		return nil, fmt.Errorf("expected ECDSA P-256 private key")
+		return nil, nil, nil, fmt.Errorf("expected ECDSA P-256 private key")
 	}
 	serialLimit := new(big.Int).Lsh(big.NewInt(1), 128)
 	serial, err := rand.Int(rand.Reader, serialLimit)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	if serial.Sign() <= 0 {
 		serial = big.NewInt(1)
@@ -338,37 +457,25 @@ func GenerateSelfSignedCertWithKey(priv *ecdsa.PrivateKey, publicHosts string, n
 
 	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	leaf, err := x509.ParseCertificate(derBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	keyDER, err := x509.MarshalECPrivateKey(priv)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	defer clear(keyDER)
 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: derBytes})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	defer clear(keyPEM)
-
-	if certPath != "" && keyPath != "" {
-		if err := os.MkdirAll(filepath.Dir(certPath), 0o700); err != nil {
-			return nil, err
-		}
-		if err := atomicWriteFile(certPath, certPEM, 0o600); err != nil {
-			return nil, err
-		}
-		if err := atomicWriteFile(keyPath, keyPEM, 0o600); err != nil {
-			return nil, err
-		}
-	}
 
 	tc, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, err
+		clear(keyPEM)
+		return nil, nil, nil, err
 	}
 	tc.Leaf = leaf
 
@@ -377,7 +484,7 @@ func GenerateSelfSignedCertWithKey(priv *ecdsa.PrivateKey, publicHosts string, n
 		Leaf:          leaf,
 		SPKISHA256Hex: SPKISHA256Hex(leaf),
 		ExpiresAt:     leaf.NotAfter.Unix(),
-	}, nil
+	}, certPEM, keyPEM, nil
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
@@ -504,18 +611,140 @@ func (cm *CertManager) Reload() error {
 	if cm.mode == TLSOff {
 		return nil
 	}
-	b, err := LoadCertBundle(cm.certPath, cm.keyPath)
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	b, certSnap, keySnap, err := loadCertBundleWithMeta(cm.certPath, cm.keyPath)
 	if err != nil {
 		return err
 	}
+	cm.certSnap = certSnap
+	cm.keySnap = keySnap
 	cm.current.Store(b)
 	return nil
+}
+
+// Maintain performs throttled periodic certificate auto-renewal (tls=selfsigned) or hot-reload (tls=cert).
+func (cm *CertManager) Maintain() {
+	if cm == nil || cm.mode == TLSOff {
+		return
+	}
+	now := cm.nowFunc()
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if !cm.lastCheck.IsZero() && !now.Before(cm.lastCheck) && now.Sub(cm.lastCheck) < cm.checkInterval {
+		return
+	}
+	cm.lastCheck = now
+	switch cm.mode {
+	case TLSSelfSigned:
+		if cm.autoRenew {
+			cm.maybeAutoRenewLocked(now)
+		}
+	case TLSCert:
+		cm.maybeReloadExternalLocked()
+	}
+}
+
+func (cm *CertManager) maybeAutoRenewLocked(now time.Time) {
+	cur := cm.current.Load()
+	if cur == nil || cur.Leaf == nil {
+		return
+	}
+	if cur.Leaf.NotAfter.Sub(now) > CertRotateWarnDays*24*time.Hour {
+		return
+	}
+	var priv *ecdsa.PrivateKey
+	if cm.keyPath != "" {
+		if loaded, err := LoadECPrivateKey(cm.keyPath); err == nil {
+			priv = loaded
+		}
+	}
+	if priv == nil {
+		if ecPriv, ok := cur.TLSCert.PrivateKey.(*ecdsa.PrivateKey); ok && ecPriv.Curve == elliptic.P256() {
+			priv = ecPriv
+		}
+	}
+	if priv == nil {
+		cm.logger.Printf("WARN: TLS auto-renewal skipped (no ECDSA P-256 private key available)")
+		return
+	}
+	publicHosts := strings.TrimSpace(cm.publicHost)
+	if publicHosts == "" {
+		publicHosts = ExtractCertPublicHosts(cur.Leaf)
+	}
+	b, certPEM, keyPEM, err := buildSelfSignedCertWithKey(priv, publicHosts, now)
+	if keyPEM != nil {
+		defer clear(keyPEM)
+	}
+	if err != nil {
+		cm.logger.Printf("WARN: TLS auto-renewal failed: %v", err)
+		return
+	}
+	if cm.certPath != "" {
+		if mkErr := os.MkdirAll(filepath.Dir(cm.certPath), 0o700); mkErr != nil {
+			cm.logger.Printf("WARN: TLS auto-renewal failed to persist %s (%v); serving renewed cert from memory", cm.certPath, mkErr)
+		} else if wErr := atomicWriteFile(cm.certPath, certPEM, 0o600); wErr != nil {
+			cm.logger.Printf("WARN: TLS auto-renewal failed to persist %s (%v); serving renewed cert from memory", cm.certPath, wErr)
+		} else {
+			if st, sErr := os.Stat(cm.certPath); sErr == nil {
+				cm.certSnap = fileSnapshot{modTime: st.ModTime(), size: st.Size(), sha256: sha256.Sum256(certPEM)}
+			}
+			cm.logger.Printf("TLS self-signed certificate auto-renewed (expires %s)", time.Unix(b.ExpiresAt, 0).UTC().Format(time.RFC3339))
+		}
+	}
+	cm.current.Store(b)
+}
+
+func (cm *CertManager) maybeReloadExternalLocked() {
+	stCert, err1 := os.Stat(cm.certPath)
+	stKey, err2 := os.Stat(cm.keyPath)
+	if err1 != nil || err2 != nil {
+		cm.logger.Printf("WARN: external TLS stat failed (keeping active cert): certErr=%v keyErr=%v", err1, err2)
+		return
+	}
+	if stCert.ModTime().Equal(cm.certSnap.modTime) && stCert.Size() == cm.certSnap.size &&
+		stKey.ModTime().Equal(cm.keySnap.modTime) && stKey.Size() == cm.keySnap.size {
+		return
+	}
+	certPEM, err := os.ReadFile(cm.certPath)
+	if err != nil {
+		cm.logger.Printf("WARN: external TLS read cert failed (keeping active cert): %v", err)
+		return
+	}
+	keyPEM, err := os.ReadFile(cm.keyPath)
+	if err != nil {
+		cm.logger.Printf("WARN: external TLS read key failed (keeping active cert): %v", err)
+		return
+	}
+	defer clear(keyPEM)
+
+	certSum := sha256.Sum256(certPEM)
+	keySum := sha256.Sum256(keyPEM)
+	if certSum == cm.certSnap.sha256 && keySum == cm.keySnap.sha256 {
+		cm.certSnap.modTime = stCert.ModTime()
+		cm.certSnap.size = stCert.Size()
+		cm.keySnap.modTime = stKey.ModTime()
+		cm.keySnap.size = stKey.Size()
+		return
+	}
+
+	b, err := parseCertBundlePEM(certPEM, keyPEM)
+	if err != nil {
+		cm.logger.Printf("WARN: external TLS hot-reload failed (keeping active cert): %v", err)
+		return
+	}
+	cm.certSnap = fileSnapshot{modTime: stCert.ModTime(), size: stCert.Size(), sha256: certSum}
+	cm.keySnap = fileSnapshot{modTime: stKey.ModTime(), size: stKey.Size(), sha256: keySum}
+	cm.current.Store(b)
+	cm.logger.Printf("TLS certificate hot-reloaded from disk (expires %s)", time.Unix(b.ExpiresAt, 0).UTC().Format(time.RFC3339))
 }
 
 func (cm *CertManager) RotateSelfSigned(publicHosts string, now time.Time) (*CertBundle, error) {
 	if cm.mode != TLSSelfSigned {
 		return nil, fmt.Errorf("cert-rotate only applies to tls=selfsigned (current: %s)", cm.mode)
 	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
 	if strings.TrimSpace(publicHosts) == "" {
 		if cur := cm.current.Load(); cur != nil && cur.Leaf != nil {
 			publicHosts = ExtractCertPublicHosts(cur.Leaf)
@@ -533,6 +762,8 @@ func (cm *CertManager) RotateSelfSignedReuseKey(publicHosts string, now time.Tim
 	if cm.mode != TLSSelfSigned {
 		return nil, fmt.Errorf("cert-rotate only applies to tls=selfsigned (current: %s)", cm.mode)
 	}
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
 	if strings.TrimSpace(publicHosts) == "" {
 		if cur := cm.current.Load(); cur != nil && cur.Leaf != nil {
 			publicHosts = ExtractCertPublicHosts(cur.Leaf)
