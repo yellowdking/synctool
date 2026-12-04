@@ -531,9 +531,9 @@ canonical_req =
   - 证书有效期锁定 **730 天（2 年）**，严格低于 Apple 平台 `≤ 825` 天叶证书兼容红线；
   - 服务端计算叶证书公钥指纹 `pin = hex(SHA256(DER(SubjectPublicKeyInfo)))`（64 位小写 hex），写入配置 URI `synctool://relay?...&pin=<pin1>[,<pin2>...]#k=<access_key>`；
   - **多指纹格式规范**：URI 参数 `pin` 支持 **逗号分隔的 `1..8` 个** 64 位十六进制 SPKI SHA-256 指纹（解析时兼容剥离可选 `sha256:` 前缀、转小写并去重）。TLS 1.3 握手时，只要对端叶证书 SPKI SHA-256 与配置列表中的**任一**指纹常量时间精确匹配即放行；全部不匹配则立即中止并返回 `ERR_TLS_PIN_MISMATCH`。
-  - **平滑续期与零停机换钥**：
-    1. **日常到期续签（推荐）**：`synctool-relay cert-rotate --reuse-key` 复用现有 `key.pem`（及原证书非回环 IP/DNS SAN）重签全新 730 天叶证书，**SPKI `pin` 完全不变**，所有已配对客户端零改动无缝衔接；
-    2. **私钥轮换（双阶段零停机）**：先执行 `synctool-relay cert-rotate --stage-next` 生成候选证书 `tls-next.crt` / `tls-next.key` 并输出双指纹 URI `pin=<cur>,<next>` 供客户端平滑导入；随后执行 `synctool-relay cert-rotate --promote-staged` 原子切换至 `cert.pem` / `key.pem` 并通过 `SIGHUP` 热重载。
+  - **自动续期与零停机换钥**：
+    1. **同钥自动续签（默认开启）**：`--tls-auto-renew`（`SYNCTOOL_TLS_AUTO_RENEW=true`）在启动及每 `60s` 检查剩余有效期，当 `≤ 30 天` 时自动复用现有 `key.pem`（及原证书非回环 IP/DNS SAN）重签 730 天叶证书，**SPKI `pin` 不变，客户端零重配**（`--read-only` 磁盘不可写时仅内存切换并告警）；也可手动执行 `synctool-relay cert-rotate --reuse-key`。
+    2. **私钥轮换（双阶段零停机）**：执行 `synctool-relay cert-rotate --stage-next` 生成 `tls-next.crt` / `tls-next.key` 并输出 `pin=<cur>,<next>` 供客户端导入；随后执行 `synctool-relay cert-rotate --promote-staged` 并由 `SIGHUP` 重载（外部证书模式 `--tls=cert` 亦每 `60s` 自动检测磁盘文件变更热重载）。
   - 客户端在 `/v1/ping` 或 `/v1/caps` 返回 `cert_expires_at` 剩余 **< 30 天**（`cert_rotate_recommended == true`）时向用户触发轮换提醒。
 - **反代模式（`tls=off`）**：服务端仅允许在监听地址为 loopback（`127.0.0.1` / `::1`）或显式配置 `TRUSTED_PROXIES` 时启用 `tls=off`；客户端对外部反代域名强制走系统根 CA 的 TLS 1.3。
 - **URI 安全红线**：`synctool://relay?...` 与 `synctool://pair?...` 中的敏感密钥（`k`、`s`）置于 `#fragment`（防止出现在 HTTP 请求或反代日志中）；所有客户端严禁将含密钥 URI 写入日志/崩溃上报，移动端严禁注册系统全局 Deep Link 拦截该 scheme。
