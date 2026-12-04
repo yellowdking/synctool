@@ -127,7 +127,7 @@ func (s *SpoolStore) InitUpload(req SpoolInitRequest, depositToken string, now t
 			SuggestMode: "pipe",
 		}
 	}
-	if mb.usedBytes+req.DeclaredTotalBytes > s.maxMailboxBytes {
+	if req.DeclaredTotalBytes > s.maxMailboxBytes-mb.usedBytes {
 		return SpoolInitResponse{}, &apiError{
 			Status:      507,
 			Code:        "ERR_OFFLINE_QUOTA_EXCEEDED",
@@ -137,7 +137,7 @@ func (s *SpoolStore) InitUpload(req SpoolInitRequest, depositToken string, now t
 			SuggestMode: "pipe",
 		}
 	}
-	if s.globalUsedBytes+req.DeclaredTotalBytes > s.maxTotalBytes {
+	if req.DeclaredTotalBytes > s.maxTotalBytes-s.globalUsedBytes {
 		return SpoolInitResponse{}, &apiError{
 			Status:      507,
 			Code:        "ERR_OFFLINE_QUOTA_EXCEEDED",
@@ -187,7 +187,7 @@ func (s *SpoolStore) InitUpload(req SpoolInitRequest, depositToken string, now t
 		if kerr != nil {
 			return SpoolInitResponse{}, kerr
 		}
-		wrappedHdr, werr := wrapSealedHeaderRaw(wrapKey, itemID, hdrBytes)
+		wrappedHdr, werr := wrapSealedHeaderRaw(&wrapKey, itemID, hdrBytes)
 		if werr != nil {
 			clear(wrapKey[:])
 			return SpoolInitResponse{}, werr
@@ -261,7 +261,7 @@ func checkSpoolChunkQuotaLocked(it *spoolItem, partSpec SpoolPartSpec, ck chunkK
 	return nil
 }
 
-func (s *SpoolStore) PrecheckPutChunk(itemID, uploadToken string, partID int, txIdx uint32, contentLen int64, now time.Time) error {
+func (s *SpoolStore) validatePutChunkArgs(itemID string, contentLen int64) error {
 	if s.backend == SpoolOff {
 		return errSpoolDisabled()
 	}
@@ -280,26 +280,40 @@ func (s *SpoolStore) PrecheckPutChunk(itemID, uploadToken string, partID int, tx
 			MaxTransportChunkBytes: s.maxTransportChunkBytes,
 		}
 	}
+	return nil
+}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *SpoolStore) validatePutChunkLocked(itemID, uploadToken string, partID int, txIdx uint32, contentLen int64, now time.Time) (*spoolItem, SpoolPartSpec, chunkKey, error) {
 	s.sweepLocked(now)
 	it, ok := s.items[itemID]
 	if !ok || it.destroyed {
-		return newAPIError(404, "ERR_NOT_FOUND", "spool item not found or expired", false)
+		return nil, SpoolPartSpec{}, chunkKey{}, newAPIError(404, "ERR_NOT_FOUND", "spool item not found or expired", false)
 	}
 	if it.committed {
-		return newAPIError(409, "ERR_INVALID_STATE", "spool item already committed", false)
+		return nil, SpoolPartSpec{}, chunkKey{}, newAPIError(409, "ERR_INVALID_STATE", "spool item already committed", false)
 	}
 	if !ConstantTimeStringEqual(it.uploadToken, uploadToken) {
-		return newAPIError(401, "ERR_UNAUTHORIZED_TOKEN", "invalid upload token", false)
+		return nil, SpoolPartSpec{}, chunkKey{}, newAPIError(401, "ERR_UNAUTHORIZED_TOKEN", "invalid upload token", false)
 	}
 	partSpec, ok := it.parts[partID]
 	if !ok || int(txIdx) >= partSpec.ChunkCount {
-		return newAPIError(400, "ERR_BAD_REQUEST", "part_id or tx_idx out of declared bounds", false)
+		return nil, SpoolPartSpec{}, chunkKey{}, newAPIError(400, "ERR_BAD_REQUEST", "part_id or tx_idx out of declared bounds", false)
 	}
 	ck := chunkKey{partID: partID, txIdx: txIdx}
-	return checkSpoolChunkQuotaLocked(it, partSpec, ck, contentLen)
+	if err := checkSpoolChunkQuotaLocked(it, partSpec, ck, contentLen); err != nil {
+		return nil, SpoolPartSpec{}, chunkKey{}, err
+	}
+	return it, partSpec, ck, nil
+}
+
+func (s *SpoolStore) PrecheckPutChunk(itemID, uploadToken string, partID int, txIdx uint32, contentLen int64, now time.Time) error {
+	if err := s.validatePutChunkArgs(itemID, contentLen); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, _, _, err := s.validatePutChunkLocked(itemID, uploadToken, partID, txIdx, contentLen, now)
+	return err
 }
 
 func (s *SpoolStore) PutChunk(
@@ -312,50 +326,16 @@ func (s *SpoolStore) PutChunk(
 	rc *http.ResponseController,
 	now time.Time,
 ) (int64, error) {
-	if s.backend == SpoolOff {
-		return 0, errSpoolDisabled()
-	}
-	if !isValidItemID(itemID) {
-		return 0, newAPIError(400, "ERR_BAD_REQUEST", "invalid item_id", false)
-	}
-	if contentLen <= 0 {
-		return 0, newAPIError(400, "ERR_BAD_REQUEST", "Content-Length must be positive", false)
-	}
-	if contentLen > s.maxTransportChunkBytes {
-		return 0, &apiError{
-			Status:                 413,
-			Code:                   "ERR_CHUNK_TOO_LARGE",
-			Message:                "chunk exceeds max_transport_chunk_bytes",
-			Retryable:              false,
-			MaxTransportChunkBytes: s.maxTransportChunkBytes,
-		}
+	if err := s.validatePutChunkArgs(itemID, contentLen); err != nil {
+		return 0, err
 	}
 
 	// Validate item, reserve inFlight bytes & lock per-chunk slot under s.mu before network I/O.
 	s.mu.Lock()
-	s.sweepLocked(now)
-	it, ok := s.items[itemID]
-	if !ok || it.destroyed {
+	it, partSpec, ck, err := s.validatePutChunkLocked(itemID, uploadToken, partID, txIdx, contentLen, now)
+	if err != nil {
 		s.mu.Unlock()
-		return 0, newAPIError(404, "ERR_NOT_FOUND", "spool item not found or expired", false)
-	}
-	if it.committed {
-		s.mu.Unlock()
-		return 0, newAPIError(409, "ERR_INVALID_STATE", "spool item already committed", false)
-	}
-	if !ConstantTimeStringEqual(it.uploadToken, uploadToken) {
-		s.mu.Unlock()
-		return 0, newAPIError(401, "ERR_UNAUTHORIZED_TOKEN", "invalid upload token", false)
-	}
-	partSpec, ok := it.parts[partID]
-	if !ok || int(txIdx) >= partSpec.ChunkCount {
-		s.mu.Unlock()
-		return 0, newAPIError(400, "ERR_BAD_REQUEST", "part_id or tx_idx out of declared bounds", false)
-	}
-	ck := chunkKey{partID: partID, txIdx: txIdx}
-	if qErr := checkSpoolChunkQuotaLocked(it, partSpec, ck, contentLen); qErr != nil {
-		s.mu.Unlock()
-		return 0, qErr
+		return 0, err
 	}
 	if it.inFlight == nil {
 		it.inFlight = make(map[chunkKey]int64)
@@ -435,7 +415,9 @@ func (s *SpoolStore) PutChunk(
 	} else {
 		diskTarget = s.chunkFilePath(mbID, itemID, partID, txIdx)
 		var rnd [8]byte
-		_, _ = rand.Read(rnd[:])
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return 0, err
+		}
 		tmpPath := fmt.Sprintf("%s.%x.tmp", diskTarget, rnd[:])
 		// Do NOT call os.MkdirAll unlocked here: itemDir was created in InitUpload,
 		// so if item was concurrently aborted/burned we never recreate an orphan directory!
@@ -448,7 +430,7 @@ func (s *SpoolStore) PutChunk(
 		}
 		var ctrStream cipher.Stream
 		if wrapItem {
-			ctrStream, err = newSpoolChunkCTR(wrapKey, itemID, partID, txIdx, writeSeq)
+			ctrStream, err = newSpoolChunkCTR(&wrapKey, itemID, partID, txIdx, writeSeq)
 			if err != nil {
 				_ = f.Close()
 				_ = os.Remove(tmpPath)
@@ -569,7 +551,7 @@ func (s *SpoolStore) Commit(itemID, uploadToken string, now time.Time) (int64, e
 	s.sweepLocked(now)
 
 	it, ok := s.items[itemID]
-	if !ok {
+	if !ok || it.destroyed {
 		return 0, newAPIError(404, "ERR_NOT_FOUND", "spool item not found or expired", false)
 	}
 	if it.committed {
@@ -647,7 +629,7 @@ func (s *SpoolStore) Abort(itemID, uploadToken string, now time.Time) error {
 	s.sweepLocked(now)
 
 	it, ok := s.items[itemID]
-	if !ok {
+	if !ok || it.destroyed {
 		return newAPIError(404, "ERR_NOT_FOUND", "spool item not found or expired", false)
 	}
 	if it.committed {
@@ -806,7 +788,7 @@ func (s *SpoolStore) ServeChunk(w http.ResponseWriter, r *http.Request, rc *http
 
 	var serveErr error
 	if wrapItem {
-		serveErr = s.serveWrappedDiskChunk(w, r, rc, f, expectedSize, wrapKey, it.id, partID, txIdx, writeSeq)
+		serveErr = s.serveWrappedDiskChunk(w, r, rc, f, expectedSize, &wrapKey, it.id, partID, txIdx, writeSeq)
 	} else if s.bw != nil {
 		info, serr := f.Stat()
 		if serr != nil {
