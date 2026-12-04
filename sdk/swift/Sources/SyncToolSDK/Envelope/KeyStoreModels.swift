@@ -205,6 +205,7 @@ internal struct PersistedKeyStoreState: Codable {
                   let cp = LocalMetaCacheCodec.openCheckpoint(localMetaKey32: mk, key: k, sealedB64u: sealed),
                   cp.expiresAt <= 0 || cp.expiresAt >= nowSec else {
                 sealedCheckpoints.removeValue(forKey: k)
+                continue
             }
         }
     }
