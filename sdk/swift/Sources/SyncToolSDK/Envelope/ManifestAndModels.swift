@@ -186,9 +186,10 @@ public struct BlobInput: Sendable {
         let copy = Data(data)
         return BlobInput(role: role, name: name, mime: mime, encoding: encoding, meta: meta) {
             var off = 0
+            let base = copy.startIndex
             return BlobReader(size: Int64(copy.count), readFn: { maxBytes in
                 guard off < copy.count && maxBytes > 0 else { return Data() }
-                let take = min(maxBytes, copy.count - off), slice = Data(copy[off..<(off + take)])
+                let take = min(maxBytes, copy.count - off), slice = Data(copy[(base + off)..<(base + off + take)])
                 off += take; return slice
             }, closeFn: {})
         }
