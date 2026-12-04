@@ -404,6 +404,19 @@ func (c *Client) Close() {
 func (c *Client) trackMsgDir(dir string) {
 	c.tempMu.Lock()
 	defer c.tempMu.Unlock()
+	if len(c.createdMsgDirs) >= 256 {
+		kept := c.createdMsgDirs[:0]
+		for _, existing := range c.createdMsgDirs {
+			if existing == dir {
+				kept = append(kept, existing)
+				continue
+			}
+			if _, err := os.Stat(existing); !os.IsNotExist(err) {
+				kept = append(kept, existing)
+			}
+		}
+		c.createdMsgDirs = kept
+	}
 	for _, existing := range c.createdMsgDirs {
 		if existing == dir {
 			return
