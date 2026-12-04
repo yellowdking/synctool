@@ -671,11 +671,11 @@ Permanently destroys the spooled item after end-to-end verification and local pe
 
 | Mode | Behavior & Security Guardrails |
 | :--- | :--- |
-| `selfsigned` *(default)* | On `init`/first start, generates & persists ECDSA P-256 leaf cert (`cert.pem`/`key.pem`, mode `0600`) in `--data-dir` with **`ExtKeyUsageServerAuth`**, explicit **IP SAN and/or DNS SAN** (from `--public-host`), **730-day validity** (strictly under Apple's ≤825-day leaf cert limit), and TLS `MinVersion = TLS 1.3`. Prints `pin = hex(SHA256(DER(SPKI)))` (64-char lowercase hex) in `synctool://relay?...#...`. Clients **MUST** strictly pin SPKI (no insecure skip-verify mode). |
-| `cert` | Loads `--tls-cert` & `--tls-key` (TLS `MinVersion = TLS 1.3`), reloads on `SIGHUP`. |
+| `selfsigned` *(default)* | On `init`/first start, generates & persists ECDSA P-256 leaf cert (`cert.pem`/`key.pem`, mode `0600`) in `--data-dir` with **`ExtKeyUsageServerAuth`**, explicit **IP SAN and/or DNS SAN** (from `--public-host`), **730-day validity** (≤825-day Apple limit), and TLS `MinVersion = TLS 1.3`. `--tls-auto-renew` (`SYNCTOOL_TLS_AUTO_RENEW`, default `true`) checks at startup and every `60s` and re-signs a fresh 730-day cert reusing `key.pem` when `<= 30 days` remain (SPKI `pin` stays identical; on `--read-only` FS, swaps in memory and logs a warning). Clients **MUST** strictly pin SPKI. |
+| `cert` | Loads `--tls-cert` & `--tls-key` (TLS `MinVersion = TLS 1.3`), automatically hot-reloading every `60s` when cert/key files change on disk (preserving the active cert on transient mid-write mismatches) and on `SIGHUP`. |
 | `off` | Plaintext HTTP (HTTP/1.1 + optional H2C) behind Nginx / Caddy / Cloudflare Tunnel. **Hard Safety Guard**: startup **MUST FAIL** if `--tls=off` AND `--listen` is non-loopback AND `--trust-proxies` is empty. |
 
-- **Rotation Lifecycle**: `/v1/ping` and `/v1/caps` return `cert_expires_at` and `cert_rotate_recommended` (`true` when `< 30 days` remain). Operators run `synctool-relay cert-rotate --reuse-key` (renews 730-day leaf cert keeping identical SPKI pin & existing SANs), or `synctool-relay cert-rotate --stage-next` (`tls-next.crt`/`tls-next.key` + dual-pin `pin=<cur>,<next>` URI) followed by `synctool-relay cert-rotate --promote-staged` + `SIGHUP` for zero-downtime key rollover.
+- **Rotation Lifecycle**: `/v1/ping` and `/v1/caps` return `cert_expires_at` and `cert_rotate_recommended` (`true` when `< 30 days` remain). With `--tls-auto-renew=true` (default), `selfsigned` renews automatically reusing `key.pem` with no pin change; operators can also run `synctool-relay cert-rotate --reuse-key` manually, or `--stage-next` (`tls-next.crt`/`tls-next.key` + `pin=<cur>,<next>`) followed by `--promote-staged` + `SIGHUP` for zero-downtime key rollover.
 
 ### 7.3 Reverse Proxy Compatibility & `TRUSTED_PROXIES`
 
