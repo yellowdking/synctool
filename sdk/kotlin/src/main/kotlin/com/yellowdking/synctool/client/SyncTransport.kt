@@ -3,7 +3,6 @@ package com.yellowdking.synctool.client
 import com.yellowdking.synctool.crypto.CryptoException
 import com.yellowdking.synctool.crypto.KeysAndAuth
 import com.yellowdking.synctool.envelope.ErrorCode
-import com.yellowdking.synctool.envelope.ManifestCodec
 import com.yellowdking.synctool.envelope.RelayProfile
 import com.yellowdking.synctool.envelope.SyncError
 import com.yellowdking.synctool.envelope.SyncUri
@@ -18,128 +17,45 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.charset.StandardCharsets
-import java.security.KeyStore
-import java.security.MessageDigest
-import java.security.SecureRandom
 import java.security.cert.CertificateException
-import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
-import javax.net.ssl.TrustManagerFactory
-import javax.net.ssl.X509TrustManager
-import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.ConnectionSpec
 import okhttp3.Headers
-import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import okhttp3.TlsVersion
-import okio.BufferedSink
-
-internal class PinnedTlsException(
-    val syncCode: String,
-    val cleanReason: String,
-    val details: Map<String, JsonElement>? = null,
-    cause: Throwable? = null,
-) : CertificateException(cleanReason, cause)
-
-internal data class RequestAuthOptions(
-    val contentType: String = "",
-    val roomToken: String = "",
-    val depositToken: String = "",
-    val uploadToken: String = "",
-    val mailboxId: String = "",
-    val mailboxAuthSeed32: ByteArray? = null,
-    val isStream: Boolean = false,
-    val streamLength: Long = 0L,
-    val streamFactory: (() -> InputStream)? = null,
-    val acceptSse: Boolean = false,
-)
-
-internal class RawHttpResponse(
-    val statusCode: Int,
-    val headers: Headers,
-    val body: ByteArray,
-)
-
-internal data class SseEvent(
-    val id: String = "",
-    val event: String = "",
-    val data: String = "",
-)
-
-internal object StopSseException : Exception("stop sse") {
-    private fun readResolve(): Any = StopSseException
-}
-
-/**
- * O(1)-heap streaming RequestBody with explicit Content-Length (never Transfer-Encoding: chunked).
- */
-internal class ChunkStreamRequestBody(
-    private val byteLength: Long,
-    private val streamFactory: () -> InputStream,
-) : RequestBody() {
-    override fun contentType(): MediaType = OCTET_STREAM
-
-    override fun contentLength(): Long = byteLength
-
-    override fun writeTo(sink: BufferedSink) {
-        streamFactory().use { input ->
-            val buf = ByteArray(32 * 1024)
-            var remaining = byteLength
-            while (remaining > 0L) {
-                val want = minOf(buf.size.toLong(), remaining).toInt()
-                val read = input.read(buf, 0, want)
-                if (read < 0) {
-                    throw IOException("stream ended prematurely ($remaining bytes remaining)")
-                }
-                if (read > 0) {
-                    sink.write(buf, 0, read)
-                    remaining -= read.toLong()
-                }
-            }
-        }
-    }
-
-    companion object {
-        private val OCTET_STREAM: MediaType = "application/octet-stream".toMediaType()
-    }
-}
 
 /**
  * HTTP/1.1 + HTTP/2 TLS 1.3 transport with multi-pin SPKI X509TrustManager,
  * scoped `409 ERR_CLOCK_SKEW` calibration (`X-Sync-TS` ONLY), 3xx redirect blocking,
  * O(1)-heap streaming, and 60s rolling SSE read timeout.
  */
-class SyncTransport(rawProfile: RelayProfile) : Closeable {
+class SyncTransport(
+    rawProfile: RelayProfile,
+    sharedHttpClient: OkHttpClient? = null,
+) : Closeable {
     val profile: RelayProfile
-    private val httpClient: OkHttpClient
-    private val sseHttpClient: OkHttpClient
+    private val ownsHttpClient: Boolean = (sharedHttpClient == null)
+    internal val httpClient: OkHttpClient
+    internal val sseHttpClient: OkHttpClient
+    private val activeCalls = ConcurrentHashMap.newKeySet<Call>()
+    private val closed = AtomicBoolean(false)
 
     /**
      * Scoped EXCLUSIVELY to HTTP `X-Sync-TS` request signing headers (`ST-P1-6`).
@@ -195,7 +111,7 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
             isDefault = rawProfile.isDefault,
         )
 
-        httpClient = buildOkHttpClient(scheme, normalizedTlsMode, validatedPins)
+        httpClient = SyncTransportTls.buildOkHttpClient(scheme, normalizedTlsMode, validatedPins, sharedHttpClient)
         sseHttpClient = httpClient.newBuilder()
             .readTimeout(SSE_READ_IDLE_TIMEOUT_SEC, TimeUnit.SECONDS)
             .build()
@@ -236,7 +152,7 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                 return doSignedOnce(method, pathAndQuery, bodyBytes, opts)
             } catch (se: SyncError) {
                 if (se.code == ErrorCode.ERR_CLOCK_SKEW && attempt == 0) {
-                    val serverTs = extractBoundedServerTs(se.details)
+                    val serverTs = SyncTransportTls.extractBoundedServerTs(se.details)
                     if (serverTs != null) {
                         calibrateClockOffset(serverTs)
                         continue
@@ -260,8 +176,8 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
         opts: RequestAuthOptions,
     ): RawHttpResponse {
         val response = executeSignedCall(httpClient, method, pathAndQuery, bodyBytes, opts)
-        return withContext(Dispatchers.IO) {
-            response.use { resp ->
+        return response.use { resp ->
+            withContext(Dispatchers.IO) {
                 val status = resp.code
                 if (status in 300..399) {
                     throw SyncError(
@@ -285,9 +201,24 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                         body = rawBytes,
                     )
                 } else {
-                    throw decodeWireError(status, resp.headers, rawBytes)
+                    throw SyncTransportTls.decodeWireError(status, resp.headers, rawBytes)
                 }
             }
+        }
+    }
+
+    /**
+     * Opens a signed streaming HTTP response and hands it immediately to [block] inside `.use { ... }`
+     * so cancellation between response arrival and block entry never leaks the socket/body.
+     */
+    internal suspend fun <T> withSignedStream(
+        method: String,
+        pathAndQuery: String,
+        opts: RequestAuthOptions,
+        block: suspend (Response) -> T,
+    ): T {
+        return openSignedStream(method, pathAndQuery, opts).use { resp ->
+            block(resp)
         }
     }
 
@@ -307,8 +238,8 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
             if (status in 200..299) {
                 return resp
             }
-            val errBytes = withContext(Dispatchers.IO) {
-                resp.use { r ->
+            val errBytes = resp.use { r ->
+                withContext(Dispatchers.IO) {
                     readUpToCap(r.body?.byteStream(), 64 * 1024)
                 }
             }
@@ -320,9 +251,9 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                     rawMessage = "relay HTTP redirect blocked for credential and SPKI pin safety",
                 )
             }
-            val wireErr = decodeWireError(status, resp.headers, errBytes)
+            val wireErr = SyncTransportTls.decodeWireError(status, resp.headers, errBytes)
             if (wireErr.code == ErrorCode.ERR_CLOCK_SKEW && attempt == 0) {
-                val serverTs = extractBoundedServerTs(wireErr.details)
+                val serverTs = SyncTransportTls.extractBoundedServerTs(wireErr.details)
                 if (serverTs != null) {
                     calibrateClockOffset(serverTs)
                     continue
@@ -345,6 +276,9 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
         bodyBytes: ByteArray?,
         opts: RequestAuthOptions,
     ): Response {
+        if (closed.get()) {
+            throw SyncError(ErrorCode.ERR_CANCELLED, retryable = false, rawMessage = "SyncTransport is closed")
+        }
         val ts = relayAuthUnixNow().toString()
         val nonce = KeysAndAuth.generateNonceHex()
 
@@ -414,22 +348,34 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
         }
 
         val call = client.newCall(reqBuilder.build())
+        activeCalls.add(call)
+        if (closed.get()) {
+            activeCalls.remove(call)
+            call.cancel()
+            throw SyncError(ErrorCode.ERR_CANCELLED, retryable = false, rawMessage = "SyncTransport is closed")
+        }
+
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation {
+                activeCalls.remove(call)
                 call.cancel()
             }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
+                    activeCalls.remove(call)
                     if (cont.isCancelled) return
                     cont.resumeWithException(classifyIoException(e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    activeCalls.remove(call)
                     if (cont.isCancelled) {
                         response.close()
                         return
                     }
-                    cont.resume(response)
+                    cont.resume(response) { _, arrived, _ ->
+                        arrived.close()
+                    }
                 }
             })
         }
@@ -439,9 +385,9 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
         response: Response,
         onEvent: suspend (SseEvent) -> Unit,
     ) {
-        withContext(Dispatchers.IO) {
-            response.use { resp ->
-                val stream = resp.body?.byteStream() ?: return@use
+        response.use { resp ->
+            withContext(Dispatchers.IO) {
+                val stream = resp.body?.byteStream() ?: return@withContext
                 val reader = BufferedReader(InputStreamReader(stream, StandardCharsets.UTF_8), 16 * 1024)
                 var curId = ""
                 var curEvent = ""
@@ -470,7 +416,6 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                             continue
                         }
                         if (line.startsWith(":")) {
-                            // Keepalive `: ping` comment
                             continue
                         }
                         val colon = line.indexOf(':')
@@ -542,9 +487,17 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
     }
 
     override fun close() {
-        httpClient.dispatcher.cancelAll()
-        sseHttpClient.dispatcher.cancelAll()
-        httpClient.connectionPool.evictAll()
+        if (!closed.compareAndSet(false, true)) return
+        for (c in activeCalls.toList()) {
+            c.cancel()
+        }
+        activeCalls.clear()
+        if (ownsHttpClient) {
+            httpClient.dispatcher.cancelAll()
+            sseHttpClient.dispatcher.cancelAll()
+            httpClient.connectionPool.evictAll()
+            httpClient.dispatcher.executorService.shutdown()
+        }
     }
 
     private fun calibrateClockOffset(serverTs: Long) {
@@ -555,126 +508,14 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
     }
 
     companion object {
-        const val CLIENT_AGENT_HEADER: String = "synctool-kotlin/0.3.0"
+        const val CLIENT_AGENT_HEADER: String = "synctool-kotlin/1.0"
         private const val MAX_CONTROL_RESPONSE_BYTES: Int = 4 * 1024 * 1024
         private const val SSE_READ_IDLE_TIMEOUT_SEC: Long = 60L
-        private const val MIN_VALID_SERVER_TS: Long = 1_700_000_000L
-        private const val MAX_VALID_SERVER_TS: Long = 4_102_444_800L
-        private const val MAX_CALIBRATED_OFFSET_SEC: Long = 86_400L
+        internal const val MAX_CALIBRATED_OFFSET_SEC: Long = 365L * 86_400L
         private val METHODS_REQUIRING_BODY = setOf("POST", "PUT", "PATCH")
 
-        private fun buildOkHttpClient(
-            scheme: String,
-            tlsMode: String,
-            validatedPins: List<String>,
-        ): OkHttpClient {
-            val builder = OkHttpClient.Builder()
-                .connectTimeout(15, TimeUnit.SECONDS)
-                .readTimeout(35, TimeUnit.SECONDS)
-                .writeTimeout(35, TimeUnit.SECONDS)
-                .callTimeout(0, TimeUnit.MILLISECONDS)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .retryOnConnectionFailure(false)
-
-            if (scheme == "http") {
-                builder.connectionSpecs(listOf(ConnectionSpec.CLEARTEXT))
-                return builder.build()
-            }
-
-            val tls13Only = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-                .tlsVersions(TlsVersion.TLS_1_3)
-                .build()
-            builder.connectionSpecs(listOf(tls13Only))
-
-            if (tlsMode == TlsMode.SPKI_PIN) {
-                val expectedPinPairs = validatedPins.map { it to KeysAndAuth.fromHex(it) }
-                val trustManager = object : X509TrustManager {
-                    override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                        throw CertificateException("client certificates unsupported")
-                    }
-
-                    override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
-                        if (chain.isNullOrEmpty()) {
-                            throw PinnedTlsException(
-                                syncCode = ErrorCode.ERR_TLS_CERT_INVALID,
-                                cleanReason = "relay presented no TLS certificate",
-                            )
-                        }
-                        val leaf = chain[0]
-                        try {
-                            leaf.checkValidity()
-                        } catch (e: CertificateException) {
-                            throw PinnedTlsException(
-                                syncCode = ErrorCode.ERR_TLS_CERT_INVALID,
-                                cleanReason = "relay certificate expired or not yet valid",
-                                cause = e,
-                            )
-                        }
-                        val spkiDer = leaf.publicKey?.encoded
-                            ?: throw PinnedTlsException(
-                                syncCode = ErrorCode.ERR_TLS_CERT_INVALID,
-                                cleanReason = "relay leaf certificate missing SPKI",
-                            )
-                        val gotDigest = KeysAndAuth.sha256(spkiDer)
-                        var matched = false
-                        for ((_, wantDigest) in expectedPinPairs) {
-                            if (MessageDigest.isEqual(gotDigest, wantDigest)) {
-                                matched = true
-                            }
-                        }
-                        if (!matched) {
-                            val gotHex = KeysAndAuth.toLowerHex(gotDigest)
-                            throw PinnedTlsException(
-                                syncCode = ErrorCode.ERR_TLS_PIN_MISMATCH,
-                                cleanReason = "relay leaf SPKI SHA-256 pin mismatch",
-                                details = mapOf(
-                                    "expected_pin" to JsonPrimitive(expectedPinPairs.first().first),
-                                    "got_pin" to JsonPrimitive(gotHex),
-                                ),
-                            )
-                        }
-                    }
-
-                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                }
-
-                val sslContext = SSLContext.getInstance("TLSv1.3")
-                sslContext.init(null, arrayOf(trustManager), SecureRandom())
-                builder.sslSocketFactory(sslContext.socketFactory, trustManager)
-
-                // Custom HostnameVerifier ONLY in spki_pin mode, re-verifying SPKI pin match on the TLS session!
-                builder.hostnameVerifier { _, session ->
-                    val peerCerts = try {
-                        session.peerCertificates
-                    } catch (_: SSLPeerUnverifiedException) {
-                        return@hostnameVerifier false
-                    }
-                    val leaf = peerCerts.firstOrNull() as? X509Certificate ?: return@hostnameVerifier false
-                    val spkiDer = leaf.publicKey?.encoded ?: return@hostnameVerifier false
-                    val gotDigest = KeysAndAuth.sha256(spkiDer)
-                    var matched = false
-                    for ((_, wantDigest) in expectedPinPairs) {
-                        if (MessageDigest.isEqual(gotDigest, wantDigest)) {
-                            matched = true
-                        }
-                    }
-                    matched
-                }
-            } else {
-                val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-                tmf.init(null as KeyStore?)
-                val sysTrustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
-                    ?: throw SyncError(ErrorCode.ERR_TLS_CERT_INVALID, rawMessage = "no system X509TrustManager available")
-                val sslContext = SSLContext.getInstance("TLSv1.3")
-                sslContext.init(null, arrayOf(sysTrustManager), SecureRandom())
-                builder.sslSocketFactory(sslContext.socketFactory, sysTrustManager)
-                // Standard hostname verification in system_ca / ca mode!
-                builder.hostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier())
-            }
-
-            return builder.build()
-        }
+        internal fun decodeWireError(statusCode: Int, headers: Headers, body: ByteArray): SyncError =
+            SyncTransportTls.decodeWireError(statusCode, headers, body)
 
         private fun readBoundedWithOverflowCheck(input: InputStream?, maxBytes: Int): ByteArray {
             if (input == null) return ByteArray(0)
@@ -709,69 +550,6 @@ class SyncTransport(rawProfile: RelayProfile) : Closeable {
                 rem -= r
             }
             return out.toByteArray()
-        }
-
-        internal fun decodeWireError(statusCode: Int, headers: Headers, body: ByteArray): SyncError {
-            val trimmed = String(body, StandardCharsets.UTF_8).trim()
-            if (statusCode == 404 && trimmed.isEmpty()) {
-                return SyncError(
-                    code = ErrorCode.ERR_AUTH_FAILED,
-                    retryable = false,
-                    httpStatus = statusCode,
-                    rawMessage = "relay rejected authentication (silent 404)",
-                )
-            }
-            if (trimmed.isNotEmpty()) {
-                val obj = try {
-                    ManifestCodec.json.parseToJsonElement(trimmed) as? JsonObject
-                } catch (_: Exception) {
-                    null
-                }
-                val wireCode = obj?.get("error")?.jsonPrimitive?.contentOrNull.orEmpty()
-                if (wireCode.isNotEmpty()) {
-                    val msg = obj?.get("message")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val retryable = obj?.get("retryable")?.jsonPrimitive?.booleanOrNull ?: false
-                    val details = LinkedHashMap<String, JsonElement>()
-                    for ((k, v) in obj.orEmpty()) {
-                        if (k == "error" || k == "message" || k == "retryable") continue
-                        details[k] = v
-                    }
-                    val retryAfter = headers["Retry-After"]
-                    if (!retryAfter.isNullOrBlank()) {
-                        details["retry_after"] = JsonPrimitive(retryAfter.trim())
-                        retryAfter.trim().toLongOrNull()?.let { sec ->
-                            details["retry_after_sec"] = JsonPrimitive(sec)
-                        }
-                    }
-                    return SyncError(
-                        code = wireCode,
-                        retryable = retryable,
-                        httpStatus = statusCode,
-                        rawMessage = msg,
-                        rawDetails = details.takeIf { it.isNotEmpty() },
-                    )
-                }
-            }
-            if (statusCode == 404) {
-                return SyncError(
-                    code = ErrorCode.ERR_AUTH_FAILED,
-                    retryable = false,
-                    httpStatus = statusCode,
-                    rawMessage = "relay returned stealth 404",
-                )
-            }
-            return SyncError(
-                code = ErrorCode.ERR_RELAY_UNREACHABLE,
-                retryable = statusCode >= 500,
-                httpStatus = statusCode,
-                rawMessage = "unexpected relay status $statusCode",
-            )
-        }
-
-        private fun extractBoundedServerTs(details: Map<String, JsonElement>?): Long? {
-            val prim = details?.get("server_ts")?.jsonPrimitive ?: return null
-            val asLong = prim.longOrNull ?: prim.doubleOrNull?.takeIf { it.isFinite() }?.toLong() ?: return null
-            return asLong.takeIf { it in MIN_VALID_SERVER_TS..MAX_VALID_SERVER_TS }
         }
     }
 }
