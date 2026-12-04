@@ -28,12 +28,13 @@ func (s *SpoolStore) EphemeralWrap() bool {
 func generateEphemeralWrapKey() ([32]byte, error) {
 	var k [32]byte
 	if _, err := rand.Read(k[:]); err != nil {
+		clear(k[:])
 		return k, err
 	}
 	return k, nil
 }
 
-func newSpoolHeaderCTR(wrapKey [32]byte, itemID string) (cipher.Stream, error) {
+func newSpoolHeaderCTR(wrapKey *[32]byte, itemID string) (cipher.Stream, error) {
 	info := spoolWrapHeaderDomain + itemID
 	okm, err := hkdf.Key(sha256.New, wrapKey[:], nil, info, spoolWrapKeyIVLen)
 	if err != nil {
@@ -47,7 +48,7 @@ func newSpoolHeaderCTR(wrapKey [32]byte, itemID string) (cipher.Stream, error) {
 	return cipher.NewCTR(block, okm[32:48]), nil
 }
 
-func wrapSealedHeaderRaw(wrapKey [32]byte, itemID string, plainHdr []byte) ([]byte, error) {
+func wrapSealedHeaderRaw(wrapKey *[32]byte, itemID string, plainHdr []byte) ([]byte, error) {
 	if len(plainHdr) != SealedHeaderLen {
 		return nil, errors.New("invalid sealed header length")
 	}
@@ -60,7 +61,7 @@ func wrapSealedHeaderRaw(wrapKey [32]byte, itemID string, plainHdr []byte) ([]by
 	return out, nil
 }
 
-func unwrapSealedHeaderB64(wrapKey [32]byte, itemID string, wrappedHdr []byte) (string, error) {
+func unwrapSealedHeaderB64(wrapKey *[32]byte, itemID string, wrappedHdr []byte) (string, error) {
 	if len(wrappedHdr) != SealedHeaderLen {
 		return "", errors.New("invalid wrapped header length")
 	}
@@ -82,7 +83,7 @@ func (it *spoolItem) sealedHeaderForListLocked() (string, error) {
 	if it.destroyed || len(it.wrappedHeaderRaw) != SealedHeaderLen {
 		return "", errors.New("ephemeral wrapped header unavailable")
 	}
-	return unwrapSealedHeaderB64(it.ephemeralWrapKey, it.id, it.wrappedHeaderRaw)
+	return unwrapSealedHeaderB64(&it.ephemeralWrapKey, it.id, it.wrappedHeaderRaw)
 }
 
 func (it *spoolItem) shredSecretsLocked() {
@@ -106,7 +107,7 @@ func buildSpoolChunkWrapInfo(itemID string, partID int, txIdx uint32, writeSeq u
 	return string(buf)
 }
 
-func newSpoolChunkCTR(wrapKey [32]byte, itemID string, partID int, txIdx uint32, writeSeq uint64) (cipher.Stream, error) {
+func newSpoolChunkCTR(wrapKey *[32]byte, itemID string, partID int, txIdx uint32, writeSeq uint64) (cipher.Stream, error) {
 	if partID < 0 || writeSeq == 0 {
 		return nil, errors.New("invalid spool chunk wrap parameters")
 	}
@@ -129,13 +130,12 @@ func (s *SpoolStore) serveWrappedDiskChunk(
 	rc *http.ResponseController,
 	f *os.File,
 	expectedSize int64,
-	wrapKey [32]byte,
+	wrapKey *[32]byte,
 	itemID string,
 	partID int,
 	txIdx uint32,
 	writeSeq uint64,
 ) error {
-	defer clear(wrapKey[:])
 	info, serr := f.Stat()
 	if serr != nil {
 		return serr
